@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=clickway2fast
+Comment=Fast autoclicker for KDE Plasma 6 Wayland
+Exec=clickway2fast
+TryExec=clickway2fast
+Icon=io.github.joe-magg.clickway2fast
+Terminal=false
+Categories=Utility;
+Keywords=autoclicker;click;autoclick;clickway2fast;cw2f;KDE;Wayland;
+StartupNotify=true

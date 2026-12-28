@@ -1,0 +1,725 @@
+/// Native Blood UI front end for the KDE-only clickway2fast.
+///
+/// Hotkeys come from KDE's GlobalShortcuts portal (no evdev or keyboard access here). Clicking
+/// goes through the privileged cw2f-helper over a Unix socket (mouse-only protocol).
+/// A 50 ms Poll timer mirrors portal toggles, daemon status, and click counts into the window.
+namespace clickway2fast
+
+pub const GUI_W: f32 = 560.0
+pub const GUI_H: f32 = 480.0
+
+pub const CPS_PRESETS: [u64; 6] = [1, 5, 10, 20, 50, 100]
+pub const CPS_PRESET_LABELS: [str; 6] = ["1", "5", "10", "20", "50", "100"]
+pub const BUTTON_LABELS: [str; 3] = ["Left", "Right", "Middle"]
+
+@derive(std.Eq)
+pub enum Msg {
+    Poll
+    ToggleActive
+    RetrySetup
+    SetPreset(u64)
+    CpsEdit { text: str }
+    CommitCps
+    SetButton(u64)
+    ChangeShortcut
+    Quit
+}
+
+pub struct State {
+    pub cps: u64
+    pub cps_text: str
+    pub button_idx: u64
+    pub daemon_fd: i32
+    pub rx: str
+    pub connected: bool
+    pub status: u64
+    pub error_code: i32
+    pub want_active: bool
+    pub engine_active: bool
+    pub clicks: u64
+    pub started_ns: u64
+    pub stopped_ns: u64
+    pub burst_seq: u64
+    pub last_clicks: u64
+    pub last_ms: u64
+    pub portal_status: u64
+    pub portal_error: i32
+    pub shortcut: str
+}
+
+pub fn button_index(code: u16) -> u64 {
+    for i in 0..BUTTON_LABELS.len() {
+        if BUTTONS[i].code == code { return i }
+    }
+    0
+}
+
+/// Parse the typed CPS field. Only integers 1..=100 are accepted.
+pub fn parse_cps(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed == "" { return .None }
+    let n = std.num.parse_u64(trimmed) ?? 0
+    if n < MIN_CPS || n > MAX_CPS { return .None }
+    .Some(n)
+}
+
+/// True while the field holds text that is neither empty nor a valid CPS value.
+pub fn cps_text_invalid(raw: str) -> bool {
+    raw.trim() != "" && parse_cps(raw) is .None
+}
+
+/// Apply a typed edit. Valid values take effect immediately; invalid text is kept for editing.
+/// Returns true when the effective CPS changed.
+pub fn apply_cps_edit(mut s: State, move text: str) -> bool {
+    s.cps_text = move text
+    match parse_cps(s.cps_text) {
+        .Some(n) => {
+            if n != s.cps {
+                s.cps = n
+                true
+            } else {
+                false
+            }
+        }
+        .None => false,
+    }
+}
+
+/// Normalize the field on Enter or focus loss; invalid text reverts to the last valid CPS.
+/// Returns true when the effective CPS changed.
+pub fn commit_cps_edit(mut s: State) -> bool {
+    match parse_cps(s.cps_text) {
+        .Some(n) => {
+            s.cps_text = "$n"
+            if n != s.cps {
+                s.cps = n
+                true
+            } else {
+                false
+            }
+        }
+        .None => {
+            s.cps_text = "${s.cps}"
+            false
+        },
+    }
+}
+
+pub fn preset_choice(cps: u64) -> u64 {
+    for i in 0..CPS_PRESETS.len() {
+        if CPS_PRESETS[i] == cps { return i }
+    }
+    999
+}
+
+/// Seconds with two decimals, e.g. 1950 ms -> "1.95".
+pub fn format_seconds(ms: u64) -> str {
+    let cs = (ms + 5) / 10
+    let whole = cs / 100
+    let frac = cs % 100
+    if frac < 10 { "$whole.0$frac" } else { "$whole.$frac" }
+}
+
+pub fn initial_state(cfg: Config) -> State {
+    let cps = if cfg.cps >= MIN_CPS && cfg.cps <= MAX_CPS { cfg.cps } else { DEFAULT_CPS }
+    State {
+        cps
+        cps_text: "$cps"
+        button_idx: button_index(cfg.button.code)
+        daemon_fd: -1
+        rx: ""
+        connected: false
+        status: STATUS_STARTING
+        error_code: 0
+        want_active: false
+        engine_active: false
+        clicks: 0
+        started_ns: 0
+        stopped_ns: 0
+        burst_seq: 0
+        last_clicks: 0
+        last_ms: 0
+        portal_status: 0
+        portal_error: 0
+        shortcut: ""
+    }
+}
+
+pub fn helper_error_title(s: State) -> str {
+    if !s.connected { return "Helper not running" }
+    if s.error_code == std.os.ENOENT || s.error_code == std.os.EACCES || s.error_code == std.os.EPERM {
+        return "Input unavailable"
+    }
+    "Clicking failed"
+}
+
+pub fn helper_error_hint(s: State) -> str {
+    if !s.connected { return "Start it, then retry." }
+    ""
+}
+
+/// Close the daemon connection and show a helper error.
+fn disconnect_daemon(mut s: State, code: i32) needs { std.os.Libc } {
+    if s.daemon_fd >= 0 {
+        std.sys.close_raw(s.daemon_fd)
+        s.daemon_fd = -1
+    }
+    s.rx = ""
+    s.connected = false
+    s.status = STATUS_ERROR
+    s.error_code = code
+    s.want_active = false
+    s.engine_active = false
+}
+
+/// Send a command line to cw2f-helper.
+fn send_daemon(mut s: State, cmd: str) needs { std.os.Libc } {
+    if s.daemon_fd < 0 { return }
+    let code: i32 = 0
+    let ok = try { write_full(s.daemon_fd, cmd)?; true } catch {
+        std.os.Errno { code: c } => {
+            code = c
+            false
+        },
+    }
+    if !ok {
+        disconnect_daemon(mut s, code)
+    }
+}
+
+/// Connect to cw2f-helper (if not already) and sync our preset/button.
+fn connect_daemon(mut s: State) needs { NativeSys, std.os.Libc } {
+    if s.daemon_fd >= 0 { return }
+    let fd = NativeSys.connect_helper()
+    if fd < 0 {
+        s.connected = false
+        s.daemon_fd = -1
+        s.status = STATUS_ERROR
+        s.error_code = -fd
+        s.want_active = false
+        s.engine_active = false
+        return
+    }
+    s.daemon_fd = fd
+    s.connected = true
+    s.rx = ""
+    s.status = STATUS_STARTING
+    s.error_code = 0
+    s.want_active = false
+    s.engine_active = false
+    send_daemon(mut s, "CPS ${s.cps}\n")
+    send_daemon(mut s, "BUTTON ${BUTTONS[s.button_idx].code}\n")
+    send_daemon(mut s, "STATUS\n")
+}
+
+fn parse_status_u64(raw: str, fallback: u64) -> u64 {
+    std.num.parse_u64(raw) ?? fallback
+}
+
+fn parse_status_i32(raw: str, fallback: i32) -> i32 {
+    let n = std.num.parse_i64(raw) ?? 0
+    n.to_i32()
+}
+
+/// Apply one `STATUS key=value ...` line from cw2f-helper.
+pub fn apply_daemon_line(mut s: State, line: str) {
+    let parts = line.split(" ")
+    if parts.len() == 0 || parts[0] != "STATUS" { return }
+    let status = s.status
+    let err = s.error_code
+    let want = s.want_active
+    let active = s.engine_active
+    let cps = s.cps
+    let button = BUTTONS[s.button_idx].code
+    let clicks = s.clicks
+    let started = s.started_ns
+    let stopped = s.stopped_ns
+    let burst = s.burst_seq
+    for tok in parts {
+        let eq = tok.find("=") ?? u64.MAX
+        if eq == u64.MAX || eq == 0 { continue }
+        let key = tok[..eq]
+        let raw = tok[eq + 1..]
+        if key == "status" { status = parse_status_u64(raw, status) }
+        else if key == "err" { err = parse_status_i32(raw, err) }
+        else if key == "want" { want = parse_status_u64(raw, 1) != 0 }
+        else if key == "active" { active = parse_status_u64(raw, 0) != 0 }
+        else if key == "cps" { cps = parse_status_u64(raw, cps) }
+        else if key == "button" { button = parse_status_u64(raw, button.to_u64()).to_u16() }
+        else if key == "clicks" { clicks = parse_status_u64(raw, clicks) }
+        else if key == "started" { started = parse_status_u64(raw, started) }
+        else if key == "stopped" { stopped = parse_status_u64(raw, stopped) }
+        else if key == "burst" { burst = parse_status_u64(raw, burst) }
+    }
+    if burst != s.burst_seq {
+        if burst > s.burst_seq && started > 0 && stopped >= started {
+            s.last_clicks = clicks
+            s.last_ms = (stopped - started) / 1_000_000
+        }
+        s.burst_seq = burst
+    }
+    s.status = status
+    s.error_code = err
+    s.want_active = want
+    s.engine_active = active
+    if cps >= MIN_CPS && cps <= MAX_CPS && cps != s.cps {
+        s.cps = cps
+        s.cps_text = "$cps"
+    }
+    s.button_idx = button_index(button)
+    s.clicks = clicks
+    s.started_ns = started
+    s.stopped_ns = stopped
+}
+
+/// Read and process pending lines from cw2f-helper.
+fn drain_daemon(mut s: State) needs { std.os.Libc } {
+    if s.daemon_fd < 0 { return }
+    let buf: [u8; 2048] = [0; 2048]
+    let closed = false
+    let close_code: i32 = std.os.ECONNRESET
+    loop {
+        let n = try { std.os.Libc.read(s.daemon_fd, mut buf)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { break }
+                closed = true
+                close_code = code
+                break
+            },
+        }
+        if n == 0 {
+            closed = true
+            break
+        }
+        let chunk = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+        s.rx.push(chunk)
+    }
+    if closed {
+        disconnect_daemon(mut s, close_code)
+        return
+    }
+    loop {
+        let nl = s.rx.find("\n") ?? u64.MAX
+        if nl == u64.MAX { break }
+        let line = s.rx[..nl].trim().clone()
+        let rest = s.rx[nl + 1..].clone()
+        s.rx = rest
+        apply_daemon_line(mut s, line)
+    }
+    if s.rx.len() > 65536 { s.rx = "" }
+}
+
+fn portal_shortcut_text() -> str needs { NativeSys } {
+    let buf: [u8; 160] = [0; 160]
+    let n = NativeSys.portal_trigger(mut buf)
+    if n <= 0 { return "" }
+    let len: u64 = if n.to_u64() > 160 { 160 } else { n.to_u64() }
+    std.text.from_utf8_slice(buf[0..len]) ?? ""
+}
+
+/// Poll timers/dbus/daemon. Called ~20 times per second.
+fn poll_gui(mut s: State) needs { NativeSys, std.os.Libc } {
+    if s.daemon_fd < 0 {
+        connect_daemon(mut s)
+    }
+    let toggles = NativeSys.portal_take_toggles()
+    let k = 0
+    while k < toggles {
+        if s.daemon_fd >= 0 {
+            send_daemon(mut s, "TOGGLE\n")
+        }
+        k += 1
+    }
+    if s.daemon_fd >= 0 {
+        drain_daemon(mut s)
+    }
+    s.portal_status = NativeSys.portal_status().to_u64()
+    s.portal_error = NativeSys.portal_error()
+    s.shortcut = portal_shortcut_text()
+}
+
+fn gui_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { NativeSys, std.os.Libc } {
+    match move msg {
+        .Poll => {
+            poll_gui(mut s)
+        },
+        .ToggleActive => {
+            if !s.connected || s.status != STATUS_READY { return }
+            if s.want_active {
+                s.want_active = false
+                send_daemon(mut s, "STOP\n")
+            } else {
+                s.want_active = true
+                s.clicks = 0
+                send_daemon(mut s, "START\n")
+            }
+        },
+        .RetrySetup => {
+            if s.daemon_fd < 0 {
+                connect_daemon(mut s)
+            }
+            if s.daemon_fd >= 0 {
+                send_daemon(mut s, "CPS ${s.cps}\n")
+                send_daemon(mut s, "BUTTON ${BUTTONS[s.button_idx].code}\n")
+                send_daemon(mut s, "RETRY\n")
+            }
+        },
+        .SetPreset(idx) => {
+            if idx < CPS_PRESETS.len() {
+                let cps = CPS_PRESETS[idx]
+                s.cps = cps
+                s.cps_text = CPS_PRESET_LABELS[idx].clone()
+                send_daemon(mut s, "CPS $cps\n")
+            }
+        },
+        .CpsEdit { text } => {
+            if apply_cps_edit(mut s, move text) {
+                send_daemon(mut s, "CPS ${s.cps}\n")
+            }
+        },
+        .CommitCps => {
+            if commit_cps_edit(mut s) {
+                send_daemon(mut s, "CPS ${s.cps}\n")
+            }
+        },
+        .SetButton(idx) => {
+            if idx < BUTTON_LABELS.len() {
+                s.button_idx = idx
+                send_daemon(mut s, "BUTTON ${BUTTONS[idx].code}\n")
+            }
+        },
+        .ChangeShortcut => {
+            let rc = NativeSys.portal_configure()
+            if rc != 0 {
+                s.portal_error = -rc
+            }
+        },
+        .Quit => {
+            cmds.quit()
+        },
+    }
+}
+
+fn gui_shell(_s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window(ui.app.MAIN, "clickway2fast", GUI_W, GUI_H)
+    sh.every("poll", std.time.millis(50), .Poll)
+}
+
+fn gui_draw(_w: ui.app.Main, s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let danger = ui.Color.srgb(240, 112, 112, 1.0)
+    let ok_ink = ui.Color.srgb(116, 220, 160, 1.0)
+    let is_err = !s.connected || s.status == STATUS_ERROR
+    let helper_ready = s.connected && s.status == STATUS_READY
+
+    let root_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let card_title_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let section_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let hero_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(0.75))
+        radius: 12.0
+        pad: ui.Insets.all(18.0)
+    })
+    let cps_invalid = cps_text_invalid(s.cps_text)
+    let cps_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 4.0)
+        radius: 6.0
+        focus_for: v.scope_id().child("cps_input")
+        bg: .Some(t.bg)
+        color: .Some(t.text)
+        border_w: 1.0
+        border: .Some(if cps_invalid { danger } else { t.border })
+    })
+
+    v.scroll("root", ui.Box { h: .Fill, gap: 14.0, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
+
+        // ---- Header ----
+        v.text("title", "clickway2fast", title_st)
+
+        // ---- Hero / primary action ----
+        v.col("hero", ui.Box { h: .Hug, gap: 12.0, style: hero_st }) { mut v =>
+            v.row("hero_row", ui.Box { h: .Hug, align: .Center, gap: 16.0 }) { mut v =>
+                v.col("hero_text", ui.Box { h: .Hug, gap: 4.0, w: .Fill }) { mut v =>
+                    let hero_title = if is_err { helper_error_title(s) }
+                        else if s.engine_active { "Clicking" }
+                        else if s.want_active || s.status == STATUS_STARTING { "Starting..." }
+                        else { "Idle" }
+                    let hero_title_st = v.style(ui.Style {
+                        font: ui.Font.sized(21.0, ui.FACE_SEMIBOLD)
+                        color: .Some(if is_err { danger } else if s.engine_active { ok_ink } else { t.text })
+                    })
+                    v.text("hero_title", hero_title, hero_title_st)
+                    if is_err {
+                        let hint = helper_error_hint(s)
+                        if hint != "" {
+                            v.text("hero_hint", hint, muted_st)
+                        }
+                    } else if s.engine_active || s.want_active {
+                        v.text("hero_stats", "${BUTTON_LABELS[s.button_idx]} · ${s.cps} CPS · ${s.clicks} clicks", muted_st)
+                    } else {
+                        v.text("hero_stats", "${s.cps} CPS · ${BUTTON_LABELS[s.button_idx]}", muted_st)
+                        if s.last_ms > 0 {
+                            v.text("hero_last", "Last run: ${s.last_clicks} clicks · ${format_seconds(s.last_ms)} s", muted_st)
+                        }
+                    }
+                }
+                if is_err {
+                    ui.kit.button(mut v, "retry", "Retry", ui.kit.ButtonStyle {
+                        kind: .Primary, size: .Lg, radius: 8.0
+                    }, .Dark, .RetrySetup)
+                } else {
+                    let btn_label = if s.want_active { "Stop" } else { "Start" }
+                    let btn_kind: ui.kit.ButtonKind = if s.want_active { .Danger } else { .Primary }
+                    ui.kit.button(mut v, "toggle", btn_label, ui.kit.ButtonStyle {
+                        kind: btn_kind, size: .Lg, radius: 8.0, disabled: !helper_ready
+                    }, .Dark, .ToggleActive)
+                }
+            }
+        }
+
+        // ---- Shortcut ----
+        ui.kit.card_toned(mut v, "shortcut", .Default, .Dark) { mut v =>
+            v.row("shortcut_row", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                v.text("shortcut_title", "Toggle shortcut", section_st)
+                v.spacer("shortcut_gap", .Fill, .Hug)
+                if s.portal_status == 2 {
+                    ui.kit.badge(mut v, "shortcut_chip", "Unavailable", .Danger, .Dark)
+                } else if s.portal_status == 0 {
+                    ui.kit.badge(mut v, "shortcut_chip", "Loading…", .Neutral, .Dark)
+                } else if s.shortcut == "" {
+                    ui.kit.badge(mut v, "shortcut_chip", "Not set", .Accent, .Dark)
+                } else {
+                    ui.kit.kbd(mut v, "shortcut_chip", s.shortcut, .Dark)
+                }
+                ui.kit.button(mut v, "change_shortcut", "Change", ui.kit.ButtonStyle {
+                    kind: .Secondary, size: .Md, radius: 8.0, disabled: s.portal_status != 1
+                }, .Dark, .ChangeShortcut)
+            }
+        }
+
+        // ---- Clicking ----
+        ui.kit.card_toned(mut v, "clicking", .Default, .Dark) { mut v =>
+            v.text("clicking_title", "Clicking", card_title_st)
+            v.row("speed_row", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                v.col("speed_text", ui.Box { h: .Hug, w: .Fill, justify: .Center }) { mut v =>
+                    v.text("speed_title", "Speed", section_st)
+                }
+                v.field("cps_input", "Speed in clicks per second", s.cps_text,
+                    ui.FieldSpec { w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 32.0 }, font: .Some(ui.Font.sized(13.0, ui.FACE_MEDIUM)), style: cps_st },
+                    |move text| .CpsEdit { text: move text })
+                v.on_input(|move e| match e.kind {
+                    .Blur => .Send(.CommitCps)
+                    .Key { key: .Enter, .. } => .Send(.CommitCps)
+                    _ => .Pass
+                })
+                v.text("cps_unit", "CPS", muted_st)
+                ui.kit.segments(mut v, "cps_presets", CPS_PRESET_LABELS, preset_choice(s.cps), 300.0, .Dark, { idx => .SetPreset(idx) })
+            }
+            ui.kit.divider_h(mut v, "clicking_divider", .Dark)
+            v.col("button_block", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                v.text("button_title", "Mouse button", section_st)
+                ui.kit.segments(mut v, "button_segments", BUTTON_LABELS, s.button_idx, 480.0, .Dark, { idx => .SetButton(idx) })
+            }
+        }
+    }
+}
+
+/// Run the native GUI. Blocks until the window closes, then closes the helper connection.
+pub fn run_gui(cfg: Config) -> u8 needs { ui.WindowHost, std.sys.Stdio, std.os.Libc, NativeSys } {
+    let _ = portal_begin()
+    let state = initial_state(cfg)
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    while r.next(
+        mut state,
+        gui_shell,
+        gui_draw,
+        gui_update,
+    ) {
+    }
+    let open_failed = r.has_open_error(ui.app.MAIN)
+    if state.daemon_fd >= 0 {
+        std.sys.close_raw(state.daemon_fd)
+    }
+    if open_failed {
+        std.sys.Stdio.eprintln("clickway2fast: could not open a GUI window (is WAYLAND_DISPLAY or DISPLAY set?).")
+        2
+    } else {
+        0
+    }
+}
+
+test "speed presets cover 1 through 100 CPS" {
+    assert CPS_PRESETS.len() == 6
+    assert CPS_PRESETS[0] == 1 && CPS_PRESETS[1] == 5 && CPS_PRESETS[2] == 10
+    assert CPS_PRESETS[3] == 20 && CPS_PRESETS[4] == 50 && CPS_PRESETS[5] == 100
+    assert preset_choice(1) == 0
+    assert preset_choice(20) == 3
+    assert preset_choice(100) == 5
+    assert preset_choice(25) == 999
+    assert preset_choice(250) == 999
+}
+
+test "typing CPS validates, applies live, and normalizes on commit" {
+    assert parse_cps("1") is .Some { value } && value == 1
+    assert parse_cps("100") is .Some { value } && value == 100
+    assert parse_cps(" 33 ") is .Some { value } && value == 33
+    assert parse_cps("") is .None
+    assert parse_cps("0") is .None
+    assert parse_cps("101") is .None
+    assert parse_cps("-5") is .None
+    assert parse_cps("abc") is .None
+    assert !cps_text_invalid("")
+    assert !cps_text_invalid("20")
+    assert cps_text_invalid("abc")
+
+    let s = initial_state(default_config())
+    assert s.cps == 20 && s.cps_text == "20"
+    assert apply_cps_edit(mut s, "3")
+    assert s.cps == 3 && s.cps_text == "3"
+    // Invalid intermediate text leaves the effective CPS alone.
+    assert !apply_cps_edit(mut s, "")
+    assert s.cps == 3 && s.cps_text == ""
+    assert !apply_cps_edit(mut s, "999")
+    assert s.cps == 3 && s.cps_text == "999"
+    // Enter/blur normalizes valid text and reverts invalid text.
+    assert !commit_cps_edit(mut s)
+    assert s.cps == 3 && s.cps_text == "3"
+    assert !apply_cps_edit(mut s, "abc")
+    assert !commit_cps_edit(mut s)
+    assert s.cps == 3 && s.cps_text == "3"
+    assert apply_cps_edit(mut s, "050")
+    assert s.cps == 50
+    assert !commit_cps_edit(mut s)
+    assert s.cps == 50 && s.cps_text == "50"
+}
+
+test "daemon STATUS cps changes sync the typed field" {
+    let s = initial_state(default_config())
+    apply_daemon_line(mut s, "STATUS status=1 err=0 active=0 want=0 cps=50 button=272 clicks=0 started=0 stopped=0 burst=0")
+    assert s.cps == 50 && s.cps_text == "50"
+    apply_daemon_line(mut s, "STATUS status=1 err=0 active=0 want=0 cps=999 button=272 clicks=0 started=0 stopped=0 burst=0")
+    assert s.cps == 50 && s.cps_text == "50"
+}
+
+test "button index and formatting helpers" {
+    assert BUTTON_LABELS.len() == 3
+    assert button_index(272) == 0
+    assert button_index(273) == 1
+    assert button_index(274) == 2
+    // Buttons outside the GUI's Left/Right/Middle set fall back to Left.
+    assert button_index(276) == 0
+    assert button_index(279) == 0
+    assert format_seconds(1950) == "1.95"
+    assert format_seconds(2000) == "2.00"
+    assert format_seconds(1005) == "1.01"
+}
+
+test "daemon STATUS lines update GUI state and summarize finished bursts" {
+    let s = initial_state(default_config())
+    apply_daemon_line(mut s, "STATUS status=1 err=0 active=1 want=1 cps=50 button=273 clicks=1 started=1000000000 stopped=0 burst=0")
+    assert s.status == STATUS_READY && s.engine_active && s.want_active
+    assert s.cps == 50 && s.button_idx == 1 && s.clicks == 1
+    assert s.started_ns == 1_000_000_000 && s.stopped_ns == 0
+
+    apply_daemon_line(mut s, "STATUS status=1 err=0 active=0 want=0 cps=50 button=273 clicks=40 started=1000000000 stopped=3000000000 burst=1")
+    assert !s.engine_active && !s.want_active && s.clicks == 40
+    assert s.burst_seq == 1 && s.last_clicks == 40 && s.last_ms == 2000
+
+    // Unknown/garbled tokens are ignored; valid fields still apply.
+    apply_daemon_line(mut s, "NOT_STATUS status=2")
+    assert s.status == STATUS_READY
+    apply_daemon_line(mut s, "STATUS status=2 err=19 active=0 want=0 cps=20 button=272 clicks=40 started=0 stopped=0 burst=1")
+    assert s.status == STATUS_ERROR && s.error_code == 19 && s.cps == 20
+
+    let cfg = default_config()
+    let other = initial_state(cfg)
+    apply_daemon_line(mut other, "STATUS status=1 err=0 active=0 want=0 cps=999 button=999 clicks=0 started=0 stopped=0 burst=0")
+    assert other.cps == 20 // out-of-range CPS rejected; default stays
+}
+
+test "helper error messages stay concise and user-facing" {
+    let s = initial_state(default_config())
+    assert helper_error_title(s) == "Helper not running"
+    assert helper_error_hint(s) == "Start it, then retry."
+    let s2 = State { connected: true, status: STATUS_ERROR, error_code: std.os.ENOENT, ..s }
+    assert helper_error_title(s2) == "Input unavailable"
+    assert helper_error_hint(s2) == ""
+    let s3 = initial_state(default_config())
+    let s4 = State { connected: true, status: STATUS_ERROR, error_code: std.os.EACCES, ..s3 }
+    assert helper_error_title(s4) == "Input unavailable"
+    let s5 = initial_state(default_config())
+    let s6 = State { connected: true, status: STATUS_ERROR, error_code: std.os.EIO, ..s5 }
+    assert helper_error_title(s6) == "Clicking failed"
+}
+
+priv fn gui_test_draw(s: clickway2fast.State, mut v: ui.View<clickway2fast.Msg>) {
+    clickway2fast.gui_draw(ui.app.MAIN, s, mut v)
+}
+
+priv fn gui_test_on(mut s: clickway2fast.State, move m: clickway2fast.Msg, move cmds: ui.Cmds<clickway2fast.Msg>) -> ui.Cmds<clickway2fast.Msg> {
+    match move m {
+        .CpsEdit { text } => { let _ = clickway2fast.apply_cps_edit(mut s, move text) }
+        .CommitCps => { let _ = clickway2fast.commit_cps_edit(mut s) }
+        _ => {}
+    }
+    cmds
+}
+
+test "cps field edits, Enter, and blur commit" {
+    let base = clickway2fast.initial_state(clickway2fast.default_config())
+    let s = clickway2fast.State { connected: true, status: clickway2fast.STATUS_READY, portal_status: 1, shortcut: "F8", cps_text: "", ..base }
+    let w = ui.Scene.open<clickway2fast.Msg>(64, clickway2fast.GUI_W, clickway2fast.GUI_H)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, gui_test_draw)
+    let id = ui.key("root").child("clicking").child("speed_row").child("cps_input")
+    w.input_with(mut s, .Focus { id }, gui_test_draw, gui_test_on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, gui_test_draw)
+
+    // Typing applies each valid intermediate value live.
+    w.input_with(mut s, .Commit { text: "3" }, gui_test_draw, gui_test_on)
+    assert s.cps == 3 && s.cps_text == "3"
+    w.input_with(mut s, .Commit { text: "3" }, gui_test_draw, gui_test_on)
+    assert s.cps == 33 && s.cps_text == "33"
+    w.input_with(mut s, .Key { key: .Enter, mods: ui.Mods {} }, gui_test_draw, gui_test_on)
+    assert s.cps == 33 && s.cps_text == "33"
+
+    // Invalid text stays while typing, then reverts to last valid on Enter.
+    w.input_with(mut s, .Key { key: .Backspace, mods: ui.Mods {} }, gui_test_draw, gui_test_on)
+    assert s.cps == 3 && s.cps_text == "3"
+    w.input_with(mut s, .Key { key: .Backspace, mods: ui.Mods {} }, gui_test_draw, gui_test_on)
+    assert s.cps == 3 && s.cps_text == ""
+    w.input_with(mut s, .Commit { text: "7" }, gui_test_draw, gui_test_on)
+    w.input_with(mut s, .Commit { text: "7" }, gui_test_draw, gui_test_on)
+    w.input_with(mut s, .Commit { text: "7" }, gui_test_draw, gui_test_on)
+    assert s.cps == 77 && s.cps_text == "777"
+    w.input_with(mut s, .Key { key: .Enter, mods: ui.Mods {} }, gui_test_draw, gui_test_on)
+    assert s.cps == 77 && s.cps_text == "77"
+
+    // Blur commits too: valid 050 normalizes to 50.
+    w.input_with(mut s, .Key { key: .Backspace, mods: ui.Mods {} }, gui_test_draw, gui_test_on)
+    w.input_with(mut s, .Key { key: .Backspace, mods: ui.Mods {} }, gui_test_draw, gui_test_on)
+    w.input_with(mut s, .Commit { text: "0" }, gui_test_draw, gui_test_on)
+    w.input_with(mut s, .Commit { text: "5" }, gui_test_draw, gui_test_on)
+    w.input_with(mut s, .Commit { text: "0" }, gui_test_draw, gui_test_on)
+    assert s.cps == 50 && s.cps_text == "050"
+    w.input_with(mut s, .Focus { id: ui.Id.none() }, gui_test_draw, gui_test_on)
+    assert s.cps == 50 && s.cps_text == "50"
+
+    // Blur with invalid text reverts to last valid.
+    w.input_with(mut s, .Focus { id }, gui_test_draw, gui_test_on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, gui_test_draw)
+    w.input_with(mut s, .Key { key: .Backspace, mods: ui.Mods {} }, gui_test_draw, gui_test_on)
+    w.input_with(mut s, .Key { key: .Backspace, mods: ui.Mods {} }, gui_test_draw, gui_test_on)
+    w.input_with(mut s, .Commit { text: "x" }, gui_test_draw, gui_test_on)
+    assert s.cps == 5 && s.cps_text == "x"
+    w.input_with(mut s, .Focus { id: ui.Id.none() }, gui_test_draw, gui_test_on)
+    assert s.cps == 5 && s.cps_text == "5"
+    w.close()
+}

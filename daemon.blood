@@ -1,0 +1,319 @@
+/// cw2f-helper: the small privileged helper for the KDE-only clickway2fast.
+///
+/// It owns only `/dev/uinput` (writing mouse button events) and a Unix socket. It never opens
+/// keyboard/evdev devices. The GUI sends simple newline commands and receives STATUS lines.
+namespace clickway2fast
+
+const DAEMON_SETTLE_MS: i64 = 250
+
+/// One connected GUI's session state.
+struct Daemon {
+    listen_fd: i32
+    client_fd: i32
+    rx: str
+    mouse_fd: i32
+    open_err: i32
+    c: Clicker
+    want_active: bool
+    cps: u64
+    button: u16
+    pressed_button: u16
+    started_ns: u64
+    stopped_ns: u64
+    burst_seq: u64
+}
+
+fn dsend(fd: i32, text: str) needs { std.os.Libc } {
+    if fd < 0 { return }
+    let _ = try { write_full(fd, text)?; true } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+fn daemon_emit_code(fd: i32, button: u16, pressed: bool) -> i32 needs { std.os.Libc } {
+    try { emit_click(fd, button, pressed)?; 0 } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+fn Daemon.status_text(d: Daemon) -> str {
+    let active: u64 = if d.c.active { 1 } else { 0 }
+    let want: u64 = if d.want_active { 1 } else { 0 }
+    let status: u64 = if d.mouse_fd >= 0 { STATUS_READY } else { STATUS_ERROR }
+    "STATUS status=$status err=${d.open_err} active=$active want=$want cps=${d.cps} button=${d.button} clicks=${d.c.clicks} started=${d.started_ns} stopped=${d.stopped_ns} burst=${d.burst_seq}\n"
+}
+
+fn Daemon.send_status(d: Daemon) needs { std.os.Libc } {
+    if d.client_fd >= 0 {
+        dsend(d.client_fd, d.status_text())
+    }
+}
+
+/// Open the virtual mouse if needed and let the compositor notice it.
+fn Daemon.ensure_mouse(mut d: Daemon) -> bool needs { LinuxSys, std.os.Libc, std.sys.Clock } {
+    if d.mouse_fd >= 0 { return true }
+    let code: i32 = 0
+    let fd = try { open_mouse()? } catch {
+        std.os.Errno { code: c } => {
+            code = c
+            -1
+        },
+    }
+    if fd < 0 {
+        d.open_err = code
+        return false
+    }
+    d.mouse_fd = fd
+    d.open_err = 0
+    std.sys.Clock.sleep(std.time.millis(DAEMON_SETTLE_MS))
+    true
+}
+
+/// Tear down the virtual mouse after a write error and stop clicking.
+fn Daemon.fail_mouse(mut d: Daemon, code: i32, now: u64) needs { LinuxSys, std.os.Libc } {
+    let was_active = d.c.active
+    let held = d.c.toggle_off()
+    if d.mouse_fd >= 0 {
+        finish_mouse(d.mouse_fd, d.pressed_button, held)
+        std.sys.close_raw(d.mouse_fd)
+        d.mouse_fd = -1
+    }
+    d.open_err = code
+    d.want_active = false
+    if was_active {
+        d.stopped_ns = now
+        d.burst_seq += 1
+    }
+}
+
+/// Stop an active burst, releasing a held button.
+fn Daemon.stop_burst(mut d: Daemon, now: u64) needs { LinuxSys, std.os.Libc } {
+    let held = d.c.toggle_off()
+    if held {
+        let code = daemon_emit_code(d.mouse_fd, d.pressed_button, false)
+        if code != 0 { d.fail_mouse(code, now) } else {
+            d.stopped_ns = now
+            d.burst_seq += 1
+        }
+    } else {
+        d.stopped_ns = now
+        d.burst_seq += 1
+    }
+}
+
+fn Daemon.disconnect_client(mut d: Daemon, now: u64) needs { LinuxSys, std.os.Libc } {
+    if d.client_fd >= 0 {
+        std.sys.close_raw(d.client_fd)
+        d.client_fd = -1
+    }
+    d.rx = ""
+    d.want_active = false
+    if d.c.active {
+        d.stop_burst(now)
+    }
+}
+
+fn Daemon.replace_client(mut d: Daemon, cfd: i32, now: u64) needs { LinuxSys, std.os.Libc } {
+    if d.client_fd >= 0 {
+        d.disconnect_client(now)
+    }
+    d.client_fd = cfd
+    d.rx = ""
+    d.send_status()
+}
+
+fn parse_after(line: str, prefix: str) -> Option<u64> {
+    if !line.starts_with(prefix) { return .None }
+    let raw = line[prefix.len()..].trim()
+    if raw.is_empty() { return .None }
+    let n = std.num.parse_u64(raw) ?? 0
+    if n == 0 { .None } else { .Some(n) }
+}
+
+fn Daemon.handle_line(mut d: Daemon, line: str, now: u64) needs { LinuxSys, std.os.Libc, std.sys.Clock } {
+    if line == "START" {
+        d.want_active = true
+        return
+    }
+    if line == "STOP" {
+        d.want_active = false
+        return
+    }
+    if line == "TOGGLE" {
+        d.want_active = !d.want_active
+        return
+    }
+    if line == "RETRY" {
+        if d.mouse_fd < 0 {
+            let _ = d.ensure_mouse()
+        }
+        d.send_status()
+        return
+    }
+    if line == "STATUS" {
+        d.send_status()
+        return
+    }
+    if line.starts_with("CPS ") {
+        if parse_after(line, "CPS ") is .Some(n) {
+            if n >= MIN_CPS && n <= MAX_CPS {
+                d.cps = n
+                d.c.timing = timing_for(n)
+                if d.c.active { d.c.next_ns = now }
+                d.send_status()
+            }
+        }
+        return
+    }
+    if line.starts_with("BUTTON ") {
+        if parse_after(line, "BUTTON ") is .Some(n) {
+            if n >= 272 && n <= 279 {
+                d.button = n.to_u16()
+                d.send_status()
+            }
+        }
+    }
+}
+
+/// Read whatever is queued on the client socket and process complete lines.
+fn Daemon.drain_client(mut d: Daemon, now: u64) needs { LinuxSys, std.os.Libc, std.sys.Clock } {
+    if d.client_fd < 0 { return }
+    let buf: [u8; 512] = [0; 512]
+    let closed = false
+    loop {
+        let n = try { std.os.Libc.read(d.client_fd, mut buf)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { break }
+                closed = true
+                break
+            },
+        }
+        if n == 0 {
+            closed = true
+            break
+        }
+        let chunk = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+        d.rx.push(chunk)
+    }
+    if closed {
+        d.disconnect_client(now)
+        return
+    }
+    loop {
+        let nl = d.rx.find("\n") ?? u64.MAX
+        if nl == u64.MAX { break }
+        let line = d.rx[..nl].trim().clone()
+        let rest = d.rx[nl + 1..].clone()
+        d.rx = rest
+        if line.len() > 0 {
+            d.handle_line(line, now)
+            if d.client_fd < 0 { break }
+        }
+    }
+}
+
+pub fn run_daemon() -> u8 needs { LinuxSys, std.os.Libc, std.sys.Clock, NativeSys, std.sys.Stdio } {
+    let lfd = NativeSys.listen_socket(438) // 0666; ac_unix_accept enforces the active-seat UID
+    if lfd < 0 {
+        std.sys.Stdio.eprintln("cw2f-helper: cannot create control socket: ${errno_text(-lfd)}")
+        return 1
+    }
+    let d = Daemon {
+        listen_fd: lfd
+        client_fd: -1
+        rx: ""
+        mouse_fd: -1
+        open_err: 0
+        c: Clicker.new(timing_for(DEFAULT_CPS))
+        want_active: false
+        cps: DEFAULT_CPS
+        button: DEFAULT_BUTTON.code
+        pressed_button: DEFAULT_BUTTON.code
+        started_ns: 0
+        stopped_ns: 0
+        burst_seq: 0
+    }
+    let _ = d.ensure_mouse()
+
+    loop {
+        if d.listen_fd < 0 { break }
+        let now = std.sys.Clock.now()
+
+        // Apply requested start/stop.
+        if d.want_active && !d.c.active {
+            if d.mouse_fd < 0 {
+                d.want_active = false
+                d.send_status()
+            } else {
+                d.c.toggle_on(now)
+                d.pressed_button = d.button
+                d.started_ns = now
+                d.stopped_ns = 0
+                d.send_status()
+            }
+        } else if !d.want_active && d.c.active {
+            d.stop_burst(now)
+            d.send_status()
+        }
+
+        // Emit the next click transition.
+        if d.c.active {
+            d.c.realign_if_late(now)
+            if d.c.due(now) is .Some(phase) {
+                let down = phase is .Press
+                let btn = if down { d.button } else { d.pressed_button }
+                let code = daemon_emit_code(d.mouse_fd, btn, down)
+                if code != 0 {
+                    d.fail_mouse(code, now)
+                    d.send_status()
+                    continue
+                }
+                if down { d.pressed_button = d.button }
+                d.c.mark(phase)
+                if down { d.send_status() }
+                continue
+            }
+        }
+
+        // Wait for socket commands or the next click deadline. While idle this blocks until a
+        // GUI connects or sends a command, so cw2f-helper uses no CPU at rest.
+        let pfds: Vec<PollFd> = []
+        pfds.push(PollFd { fd: d.listen_fd, events: POLLIN, revents: 0 })
+        let client_slot: i64 = -1
+        if d.client_fd >= 0 {
+            client_slot = pfds.len().to_i64()
+            pfds.push(PollFd { fd: d.client_fd, events: POLLIN, revents: 0 })
+        }
+        let timeout_ms: i32 = if d.c.active {
+            let budget = d.c.next_ns.saturating_sub(now)
+            (budget / 1_000_000).to_i32()
+        } else {
+            -1
+        }
+        if poll_fds(mut pfds, timeout_ms) is .None {
+            continue
+        }
+
+        // Client events first (so a disconnect does not disturb the accepted-connection loop).
+        if client_slot >= 0 {
+            let idx = client_slot.to_u64()
+            let rev = pfds[idx].revents
+            if (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                d.disconnect_client(now)
+            } else if (rev & POLLIN) != 0 {
+                d.drain_client(now)
+            }
+        }
+
+        // Accept one or more pending GUI connections on the listening socket.
+        if (pfds[0].revents & POLLIN) != 0 {
+            loop {
+                let cfd = NativeSys.accept_client(d.listen_fd)
+                if cfd < 0 { break }
+                d.replace_client(cfd, now)
+            }
+        }
+    }
+    0u8
+}

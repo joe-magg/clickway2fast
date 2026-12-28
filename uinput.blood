@@ -1,0 +1,122 @@
+/// Virtual mouse injected through /dev/uinput.
+///
+/// Uses the legacy `uinput_user_dev` setup write (still supported by the kernel) so that
+/// no pointer-bearing ioctl is needed: every ioctl takes an integer argument.
+namespace clickway2fast
+
+pub const UINPUT_PATH: str = "/dev/uinput"
+pub const DEVICE_NAME: str = "clickway2fast virtual mouse"
+
+/// sizeof(struct uinput_user_dev): name[80] + input_id(8) + ff_effects_max(4) + 4*abs*[64]*4.
+pub const UINPUT_USER_DEV_BYTES: u64 = 1116
+pub const CLICK_EVENT_BYTES: u64 = 48
+
+const BUS_USB: u16 = 0x0003
+const VENDOR_ID: u16 = 0x1209
+const PRODUCT_ID: u16 = 0x0001
+const VERSION_ID: u16 = 0x0001
+
+/// BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA, BTN_FORWARD, BTN_BACK, BTN_TASK.
+pub const UINPUT_BUTTONS: [u16; 8] = [272, 273, 274, 275, 276, 277, 278, 279]
+
+/// Build the 1116-byte legacy `uinput_user_dev` setup record.
+pub fn build_user_dev(name: str) -> [u8; 1116] {
+    let out: [u8; 1116] = [0; 1116]
+    let n = if name.len() < 79 { name.len() } else { 79 }
+    for i in 0..n {
+        out[i] = std.text.byte(name, i)
+    }
+    std.bytes.store_u16_le_slice(mut out, 80, BUS_USB)
+    std.bytes.store_u16_le_slice(mut out, 82, VENDOR_ID)
+    std.bytes.store_u16_le_slice(mut out, 84, PRODUCT_ID)
+    std.bytes.store_u16_le_slice(mut out, 86, VERSION_ID)
+    // out[88..92] is ff_effects_max = 0; absmax/min/fuzz/flat stay zero.
+    out
+}
+
+/// Build two input_event records: the button transition followed by SYN_REPORT.
+pub fn build_click(button: u16, pressed: bool) -> [u8; 48] {
+    let out: [u8; 48] = [0; 48]
+    let value: u32 = if pressed { 1 } else { 0 }
+    std.bytes.store_u16_le_slice(mut out, 16, EV_KEY)
+    std.bytes.store_u16_le_slice(mut out, 18, button)
+    std.bytes.store_u32_le_slice(mut out, 20, value)
+    std.bytes.store_u16_le_slice(mut out, 24 + 16, EV_SYN)
+    std.bytes.store_u16_le_slice(mut out, 24 + 18, SYN_REPORT)
+    std.bytes.store_u32_le_slice(mut out, 24 + 20, 0)
+    out
+}
+
+/// Write all bytes, looping on short writes.
+pub fn write_full(fd: i32, bytes: [u8]) -> () needs { std.os.Libc } fails { std.os.Errno } {
+    let off: u64 = 0
+    while off < bytes.len() {
+        let n = std.os.Libc.write(fd, bytes[off..])?
+        if n <= 0 { break }
+        off += n.to_u64()
+    }
+}
+
+/// Create the virtual mouse. The caller owns the returned fd and should destroy it before
+/// closing (or simply close it; the kernel removes the device on close).
+pub fn open_mouse() -> i32 needs { LinuxSys, std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.Libc.open(UINPUT_PATH, UINPUT_OPEN_FLAGS, 0u32)?
+    errdefer std.sys.close_raw(fd)
+    ctl(fd, UI_SET_EVBIT, EV_KEY.to_u64())?
+    ctl(fd, UI_SET_EVBIT, EV_REL.to_u64())?
+    for code in UINPUT_BUTTONS {
+        ctl(fd, UI_SET_KEYBIT, code.to_u64())?
+    }
+    ctl(fd, UI_SET_RELBIT, REL_X.to_u64())?
+    ctl(fd, UI_SET_RELBIT, REL_Y.to_u64())?
+    let setup = build_user_dev(DEVICE_NAME)
+    write_full(fd, setup)?
+    ctl(fd, UI_DEV_CREATE, 0)?
+    fd
+}
+
+/// Emit one button press or release (with SYN_REPORT).
+pub fn emit_click(fd: i32, button: u16, pressed: bool) -> () needs { std.os.Libc } fails { std.os.Errno } {
+    let ev = build_click(button, pressed)
+    write_full(fd, ev)?
+}
+
+/// Release the button if held, destroy the virtual device, and ignore cleanup errors.
+pub fn finish_mouse(fd: i32, button: u16, pressed: bool) needs { LinuxSys, std.os.Libc } {
+    if pressed {
+        let _ = try { emit_click(fd, button, false)?; true } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+    let _ = try { ctl(fd, UI_DEV_DESTROY, 0)?; true } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+test "user_dev layout and identity" {
+    let setup = build_user_dev(DEVICE_NAME)
+    assert setup.len() == UINPUT_USER_DEV_BYTES
+    assert setup[0] == 'c'
+    // NUL terminator after the 27-byte name.
+    assert setup[27] == 0
+    assert setup[80] == 0x03 && setup[81] == 0x00 // BUS_USB LE
+    assert setup[82] == 0x09 && setup[83] == 0x12 // vendor 0x1209 LE
+    assert setup[84] == 0x01 && setup[85] == 0x00 // product 0x0001 LE
+    assert setup[86] == 0x01 && setup[87] == 0x00 // version 1 LE
+    assert setup[88] == 0 && setup[89] == 0 && setup[90] == 0 && setup[91] == 0
+}
+
+test "click events carry button, value, and SYN_REPORT" {
+    let press = build_click(272, true)
+    assert press.len() == CLICK_EVENT_BYTES
+    assert std.bytes.load_u16_le(press, 16) == EV_KEY
+    assert std.bytes.load_u16_le(press, 18) == 272
+    assert std.bytes.load_u32_le(press, 20) == 1
+    assert std.bytes.load_u16_le(press, 40) == EV_SYN
+    assert std.bytes.load_u16_le(press, 42) == SYN_REPORT
+    let release = build_click(272, false)
+    assert std.bytes.load_u16_le(release, 18) == 272
+    assert std.bytes.load_u32_le(release, 20) == 0
+    let side = build_click(275, true)
+    assert std.bytes.load_u16_le(side, 18) == 275
+}

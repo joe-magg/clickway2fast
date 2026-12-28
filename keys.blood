@@ -1,0 +1,411 @@
+/// Configurable hotkey and mouse-button names.
+namespace clickway2fast
+
+pub struct NamedKey {
+    pub code: u16
+    pub name: str
+    pub alias: str = ""
+}
+
+pub struct Hotkey {
+    pub code: u16
+    pub name: str
+}
+
+pub struct ButtonSpec {
+    pub code: u16
+    pub name: str
+    pub label: str
+}
+
+pub const DEFAULT_HOTKEY: Hotkey = Hotkey { code: 66, name: "F8" }
+pub const DEFAULT_CPS: u64 = 20
+pub const MIN_CPS: u64 = 1
+pub const MAX_CPS: u64 = 100
+pub const MAX_SELF_TEST_SECONDS: u64 = 3600
+pub const MAX_KEY_CODE: u64 = 0x2ff
+
+/// Linux evdev key codes from <linux/input-event-codes.h>. Numeric codes work too.
+pub const KEYS: [NamedKey; 156] = [
+    NamedKey { code: 1, name: "Esc", alias: "escape" },
+    NamedKey { code: 2, name: "1" },
+    NamedKey { code: 3, name: "2" },
+    NamedKey { code: 4, name: "3" },
+    NamedKey { code: 5, name: "4" },
+    NamedKey { code: 6, name: "5" },
+    NamedKey { code: 7, name: "6" },
+    NamedKey { code: 8, name: "7" },
+    NamedKey { code: 9, name: "8" },
+    NamedKey { code: 10, name: "9" },
+    NamedKey { code: 11, name: "0" },
+    NamedKey { code: 12, name: "Minus" },
+    NamedKey { code: 13, name: "Equal" },
+    NamedKey { code: 14, name: "Backspace" },
+    NamedKey { code: 15, name: "Tab" },
+    NamedKey { code: 16, name: "Q" },
+    NamedKey { code: 17, name: "W" },
+    NamedKey { code: 18, name: "E" },
+    NamedKey { code: 19, name: "R" },
+    NamedKey { code: 20, name: "T" },
+    NamedKey { code: 21, name: "Y" },
+    NamedKey { code: 22, name: "U" },
+    NamedKey { code: 23, name: "I" },
+    NamedKey { code: 24, name: "O" },
+    NamedKey { code: 25, name: "P" },
+    NamedKey { code: 26, name: "LeftBrace" },
+    NamedKey { code: 27, name: "RightBrace" },
+    NamedKey { code: 28, name: "Enter", alias: "return" },
+    NamedKey { code: 29, name: "LeftCtrl", alias: "lctrl" },
+    NamedKey { code: 30, name: "A" },
+    NamedKey { code: 31, name: "S" },
+    NamedKey { code: 32, name: "D" },
+    NamedKey { code: 33, name: "F" },
+    NamedKey { code: 34, name: "G" },
+    NamedKey { code: 35, name: "H" },
+    NamedKey { code: 36, name: "J" },
+    NamedKey { code: 37, name: "K" },
+    NamedKey { code: 38, name: "L" },
+    NamedKey { code: 39, name: "Semicolon" },
+    NamedKey { code: 40, name: "Apostrophe" },
+    NamedKey { code: 41, name: "Grave", alias: "backtick" },
+    NamedKey { code: 42, name: "LeftShift", alias: "lshift" },
+    NamedKey { code: 43, name: "Backslash" },
+    NamedKey { code: 44, name: "Z" },
+    NamedKey { code: 45, name: "X" },
+    NamedKey { code: 46, name: "C" },
+    NamedKey { code: 47, name: "V" },
+    NamedKey { code: 48, name: "B" },
+    NamedKey { code: 49, name: "N" },
+    NamedKey { code: 50, name: "M" },
+    NamedKey { code: 51, name: "Comma" },
+    NamedKey { code: 52, name: "Dot", alias: "period" },
+    NamedKey { code: 53, name: "Slash" },
+    NamedKey { code: 54, name: "RightShift", alias: "rshift" },
+    NamedKey { code: 55, name: "KpAsterisk" },
+    NamedKey { code: 56, name: "LeftAlt", alias: "lalt" },
+    NamedKey { code: 57, name: "Space" },
+    NamedKey { code: 58, name: "CapsLock" },
+    NamedKey { code: 59, name: "F1" },
+    NamedKey { code: 60, name: "F2" },
+    NamedKey { code: 61, name: "F3" },
+    NamedKey { code: 62, name: "F4" },
+    NamedKey { code: 63, name: "F5" },
+    NamedKey { code: 64, name: "F6" },
+    NamedKey { code: 65, name: "F7" },
+    NamedKey { code: 66, name: "F8" },
+    NamedKey { code: 67, name: "F9" },
+    NamedKey { code: 68, name: "F10" },
+    NamedKey { code: 69, name: "NumLock" },
+    NamedKey { code: 70, name: "ScrollLock" },
+    NamedKey { code: 71, name: "Kp7" },
+    NamedKey { code: 72, name: "Kp8" },
+    NamedKey { code: 73, name: "Kp9" },
+    NamedKey { code: 74, name: "KpMinus" },
+    NamedKey { code: 75, name: "Kp4" },
+    NamedKey { code: 76, name: "Kp5" },
+    NamedKey { code: 77, name: "Kp6" },
+    NamedKey { code: 78, name: "KpPlus" },
+    NamedKey { code: 79, name: "Kp1" },
+    NamedKey { code: 80, name: "Kp2" },
+    NamedKey { code: 81, name: "Kp3" },
+    NamedKey { code: 82, name: "Kp0" },
+    NamedKey { code: 83, name: "KpDot" },
+    NamedKey { code: 87, name: "F11" },
+    NamedKey { code: 88, name: "F12" },
+    NamedKey { code: 96, name: "KpEnter" },
+    NamedKey { code: 97, name: "RightCtrl", alias: "rctrl" },
+    NamedKey { code: 98, name: "KpSlash" },
+    NamedKey { code: 99, name: "SysRq", alias: "printscreen" },
+    NamedKey { code: 100, name: "RightAlt", alias: "ralt" },
+    NamedKey { code: 102, name: "Home" },
+    NamedKey { code: 103, name: "Up" },
+    NamedKey { code: 104, name: "PageUp", alias: "pgup" },
+    NamedKey { code: 105, name: "Left" },
+    NamedKey { code: 106, name: "Right" },
+    NamedKey { code: 107, name: "End" },
+    NamedKey { code: 108, name: "Down" },
+    NamedKey { code: 109, name: "PageDown", alias: "pgdn" },
+    NamedKey { code: 110, name: "Insert", alias: "ins" },
+    NamedKey { code: 111, name: "Delete", alias: "del" },
+    NamedKey { code: 113, name: "Mute" },
+    NamedKey { code: 114, name: "VolumeDown", alias: "voldown" },
+    NamedKey { code: 115, name: "VolumeUp", alias: "volup" },
+    NamedKey { code: 116, name: "Power" },
+    NamedKey { code: 117, name: "KpEqual" },
+    NamedKey { code: 119, name: "Pause" },
+    NamedKey { code: 121, name: "KpComma" },
+    NamedKey { code: 125, name: "LeftMeta", alias: "super" },
+    NamedKey { code: 126, name: "RightMeta" },
+    NamedKey { code: 127, name: "Compose" },
+    NamedKey { code: 128, name: "Stop" },
+    NamedKey { code: 129, name: "Again" },
+    NamedKey { code: 130, name: "Props" },
+    NamedKey { code: 131, name: "Undo" },
+    NamedKey { code: 132, name: "Front" },
+    NamedKey { code: 133, name: "Copy" },
+    NamedKey { code: 134, name: "Open" },
+    NamedKey { code: 135, name: "Paste" },
+    NamedKey { code: 136, name: "Find" },
+    NamedKey { code: 137, name: "Cut" },
+    NamedKey { code: 138, name: "Help" },
+    NamedKey { code: 139, name: "Menu" },
+    NamedKey { code: 140, name: "Calc" },
+    NamedKey { code: 142, name: "Sleep" },
+    NamedKey { code: 143, name: "WakeUp" },
+    NamedKey { code: 150, name: "WWW", alias: "browser" },
+    NamedKey { code: 155, name: "Mail" },
+    NamedKey { code: 158, name: "Back" },
+    NamedKey { code: 159, name: "Forward" },
+    NamedKey { code: 163, name: "NextSong", alias: "nexttrack" },
+    NamedKey { code: 164, name: "PlayPause" },
+    NamedKey { code: 165, name: "PreviousSong", alias: "prevtrack" },
+    NamedKey { code: 166, name: "StopCD" },
+    NamedKey { code: 167, name: "Record" },
+    NamedKey { code: 168, name: "Rewind" },
+    NamedKey { code: 172, name: "HomePage" },
+    NamedKey { code: 173, name: "Refresh" },
+    NamedKey { code: 183, name: "F13" },
+    NamedKey { code: 184, name: "F14" },
+    NamedKey { code: 185, name: "F15" },
+    NamedKey { code: 186, name: "F16" },
+    NamedKey { code: 187, name: "F17" },
+    NamedKey { code: 188, name: "F18" },
+    NamedKey { code: 189, name: "F19" },
+    NamedKey { code: 190, name: "F20" },
+    NamedKey { code: 191, name: "F21" },
+    NamedKey { code: 192, name: "F22" },
+    NamedKey { code: 193, name: "F23" },
+    NamedKey { code: 194, name: "F24" },
+    NamedKey { code: 207, name: "Play" },
+    NamedKey { code: 208, name: "FastForward" },
+    NamedKey { code: 210, name: "Print" },
+    NamedKey { code: 217, name: "Search" },
+    NamedKey { code: 224, name: "BrightnessDown" },
+    NamedKey { code: 225, name: "BrightnessUp" },
+    NamedKey { code: 226, name: "Media" },
+]
+
+/// Mouse buttons the virtual uinput mouse advertises (BTN_LEFT..BTN_TASK).
+pub const BUTTONS: [ButtonSpec; 8] = [
+    ButtonSpec { code: 272, name: "left", label: "BTN_LEFT" },
+    ButtonSpec { code: 273, name: "right", label: "BTN_RIGHT" },
+    ButtonSpec { code: 274, name: "middle", label: "BTN_MIDDLE" },
+    ButtonSpec { code: 275, name: "side", label: "BTN_SIDE" },
+    ButtonSpec { code: 276, name: "extra", label: "BTN_EXTRA" },
+    ButtonSpec { code: 277, name: "forward", label: "BTN_FORWARD" },
+    ButtonSpec { code: 278, name: "back", label: "BTN_BACK" },
+    ButtonSpec { code: 279, name: "task", label: "BTN_TASK" },
+]
+
+pub const DEFAULT_BUTTON: ButtonSpec = ButtonSpec { code: 272, name: "left", label: "BTN_LEFT" }
+
+pub struct PunctKey {
+    pub symbol: str
+    pub code: u16
+}
+
+/// Single-character punctuation names accepted by hotkey parsing and the GUI key recorder.
+pub const PUNCT_KEYS: [PunctKey; 11] = [
+    PunctKey { symbol: "-", code: 12 },
+    PunctKey { symbol: "=", code: 13 },
+    PunctKey { symbol: "[", code: 26 },
+    PunctKey { symbol: "]", code: 27 },
+    PunctKey { symbol: ";", code: 39 },
+    PunctKey { symbol: "'", code: 40 },
+    PunctKey { symbol: "`", code: 41 },
+    PunctKey { symbol: "\\", code: 43 },
+    PunctKey { symbol: ",", code: 51 },
+    PunctKey { symbol: ".", code: 52 },
+    PunctKey { symbol: "/", code: 53 },
+]
+
+/// True when `code` is one of the mouse buttons handled by the virtual mouse and input files.
+pub fn is_mouse_button(code: u16) -> bool {
+    for b in BUTTONS {
+        if b.code == code { return true }
+    }
+    false
+}
+
+/// Canonical name for a Linux key/button code, or "code N" for unnamed codes.
+pub fn key_label(code: u16) -> str {
+    for k in KEYS {
+        if k.code == code { return k.name.clone() }
+    }
+    for b in BUTTONS {
+        if b.code == code { return b.label.clone() }
+    }
+    "code ${code}"
+}
+
+/// Parse a decimal or 0x-prefixed hexadecimal Linux input code. Zero is rejected.
+priv fn parse_code_number(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let lower = std.text.ascii_lower_str(t)
+    let n = if lower.starts_with("0x") {
+        std.num.parse_u64_radix(lower[2..], 16) ?? 0
+    } else {
+        std.num.parse_u64(lower) ?? 0
+    }
+    if n == 0 { return .None }
+    .Some(n)
+}
+
+/// Lowercase ASCII token with underscores, hyphens, and spaces removed.
+priv fn compact_token(s: str) -> str {
+    let a = s.replace("_", "")
+    let b = a.replace("-", "")
+    let c = b.replace(" ", "")
+    c
+}
+
+/// Parse a hotkey name ("F8", "key_f8", "page_up", "BTN_SIDE", "66", "0x42").
+/// Single digits are the digit keys (e.g. "1" is KEY_1 = 2); write "0x01" or "KEY_ESC"
+/// for low numeric Linux codes.
+pub fn parse_hotkey(raw: str) -> Option<Hotkey> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    for p in PUNCT_KEYS {
+        if trimmed == p.symbol {
+            return .Some(Hotkey { code: p.code, name: key_label(p.code) })
+        }
+    }
+    if trimmed.starts_with("-") { return .None }
+    if trimmed.len() > 1 {
+        let number = parse_code_number(trimmed)
+        if number is .Some(n) {
+            if n > MAX_KEY_CODE { return .None }
+            let code = n.to_u16()
+            return .Some(Hotkey { code, name: key_label(code) })
+        }
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    let stripped = if lower.starts_with("key_") { lower[4..].clone() } else { lower.clone() }
+    let token = compact_token(stripped)
+    if token.is_empty() { return .None }
+    for k in KEYS {
+        if compact_token(std.text.ascii_lower_str(k.name)) == token {
+            return .Some(Hotkey { code: k.code, name: k.name.clone() })
+        }
+        if !k.alias.is_empty() && compact_token(k.alias) == token {
+            return .Some(Hotkey { code: k.code, name: k.name.clone() })
+        }
+    }
+    for b in BUTTONS {
+        let button_token = compact_token("btn${b.name}")
+        if button_token == token {
+            return .Some(Hotkey { code: b.code, name: b.label.clone() })
+        }
+    }
+    .None
+}
+
+/// Parse a mouse button for clicking: left, right, middle, side, extra, forward, back, task
+/// (also BTN_* forms or Linux codes 272..279).
+pub fn parse_button(raw: str) -> Option<ButtonSpec> {
+    let number = parse_code_number(raw)
+    if number is .Some(n) {
+        for b in BUTTONS {
+            if b.code.to_u64() == n { return .Some(ButtonSpec { code: b.code, name: b.name.clone(), label: b.label.clone() }) }
+        }
+        return .None
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.starts_with("-") { return .None }
+    let lower = std.text.ascii_lower_str(trimmed)
+    let stripped = if lower.starts_with("btn_") { lower[4..].clone() } else { lower.clone() }
+    let token = compact_token(stripped)
+    let name = if token.starts_with("btn") { token[3..] } else { token[..] }
+    for b in BUTTONS {
+        if b.name == name { return .Some(ButtonSpec { code: b.code, name: b.name.clone(), label: b.label.clone() }) }
+    }
+    .None
+}
+
+/// Text for `--list-keys`.
+pub fn keys_help() -> str {
+    let out = "Keyboard keys (case-insensitive; KEY_ prefix, '_' and '-' are optional):\n"
+    let col: u64 = 0
+    for k in KEYS {
+        if col >= 8 {
+            out.push("\n")
+            col = 0
+        }
+        out.push("  ${k.name}")
+        col += 1
+    }
+    out.push("\nMouse buttons: ")
+    for b in BUTTONS {
+        out.push(" ${b.label}(${b.name})")
+    }
+    out.push("\nNumeric Linux codes are accepted too: 66 or 0x42 (F8), 272 (BTN_LEFT).\n")
+    out
+}
+
+test "parse common hotkey spellings" {
+    let hk = parse_hotkey("F8") ?? DEFAULT_HOTKEY
+    assert hk.code == 66 && hk.name == "F8"
+    let lower = parse_hotkey("f8") ?? Hotkey { code: 0, name: "" }
+    assert lower.code == 66
+    let prefixed = parse_hotkey("KEY_F8") ?? Hotkey { code: 0, name: "" }
+    assert prefixed.code == 66
+    let numeric = parse_hotkey("66") ?? Hotkey { code: 0, name: "" }
+    assert numeric.code == 66 && numeric.name == "F8"
+    let hex = parse_hotkey("0x42") ?? Hotkey { code: 0, name: "" }
+    assert hex.code == 66 && hex.name == "F8"
+    // Single digits name the top-row keys rather than Linux codes 1..9.
+    let one = parse_hotkey("1") ?? Hotkey { code: 0, name: "" }
+    assert one.code == 2 && one.name == "1"
+    assert (parse_hotkey("0x01") ?? Hotkey { code: 0, name: "" }).code == 1
+    assert (parse_hotkey("KEY_1") ?? Hotkey { code: 0, name: "" }).code == 2
+    // Printable punctuation maps to its Linux key code (used by the GUI key recorder and field).
+    assert (parse_hotkey("-") ?? DEFAULT_HOTKEY).code == 12
+    assert (parse_hotkey("[") ?? DEFAULT_HOTKEY).code == 26
+    assert (parse_hotkey("/") ?? DEFAULT_HOTKEY).code == 53
+    assert (parse_hotkey(".") ?? Hotkey { code: 0, name: "" }).name == "Dot"
+}
+
+test "parse aliases, punctuation, and arrow names" {
+    assert (parse_hotkey("escape") ?? DEFAULT_HOTKEY).code == 1
+    assert (parse_hotkey("return") ?? DEFAULT_HOTKEY).code == 28
+    assert (parse_hotkey("page_up") ?? DEFAULT_HOTKEY).code == 104
+    assert (parse_hotkey("PageUp") ?? DEFAULT_HOTKEY).code == 104
+    assert (parse_hotkey("pgdn") ?? DEFAULT_HOTKEY).code == 109
+    assert (parse_hotkey("left") ?? DEFAULT_HOTKEY).code == 105
+    assert parse_hotkey("mouse_left") is .None
+    // The name "0" is the top-row digit key (KEY_0 = 11), not numeric code zero.
+    assert (parse_hotkey("0") ?? DEFAULT_HOTKEY).code == 11
+    assert (parse_hotkey("BTN_LEFT") ?? DEFAULT_HOTKEY).code == 272
+    assert (parse_hotkey("btn_side") ?? DEFAULT_HOTKEY).code == 275
+    assert is_mouse_button(275) && !is_mouse_button(66) && !is_mouse_button(105)
+    assert (parse_hotkey("0x113") ?? DEFAULT_HOTKEY).code == 275
+    assert (parse_hotkey("F24") ?? DEFAULT_HOTKEY).code == 194
+    assert (parse_hotkey("0x2ff") ?? DEFAULT_HOTKEY).code == 767
+}
+
+test "reject invalid hotkeys" {
+    assert parse_hotkey("") is .None
+    assert parse_hotkey("0x0") is .None
+    assert parse_hotkey("00") is .None
+    assert parse_hotkey("f25") is .None
+    assert parse_hotkey("768") is .None
+    assert parse_hotkey("0x300") is .None
+    assert parse_hotkey("nope") is .None
+    assert parse_hotkey("-1") is .None
+}
+
+test "parse mouse buttons" {
+    let b = parse_button("left") ?? DEFAULT_BUTTON
+    assert b.code == 272 && b.label == "BTN_LEFT"
+    assert (parse_button("BTN_RIGHT") ?? DEFAULT_BUTTON).code == 273
+    assert (parse_button("middle") ?? DEFAULT_BUTTON).code == 274
+    assert (parse_button("side") ?? DEFAULT_BUTTON).code == 275
+    assert (parse_button("extra") ?? DEFAULT_BUTTON).code == 276
+    assert (parse_button("forward") ?? DEFAULT_BUTTON).code == 277
+    assert (parse_button("back") ?? DEFAULT_BUTTON).code == 278
+    assert (parse_button("task") ?? DEFAULT_BUTTON).code == 279
+    assert (parse_button("279") ?? DEFAULT_BUTTON).code == 279
+    assert (parse_button("f8") is .None)
+    assert (parse_button("999") is .None)
+}

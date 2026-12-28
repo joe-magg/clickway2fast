@@ -1,0 +1,389 @@
+/// Background clicking engine shared by the GUI and (optionally) other front ends.
+///
+/// A dedicated OS thread owns the uinput mouse fd and the evdev hotkey devices. The UI
+/// communicates through one mutex-protected state block: it writes desired settings and
+/// reads back status, click counts, and burst summaries.
+namespace clickway2fast
+
+pub const STATUS_STARTING: u64 = 0
+pub const STATUS_READY: u64 = 1
+pub const STATUS_ERROR: u64 = 2
+
+pub const ERR_NONE: u64 = 0
+pub const ERR_UINPUT: u64 = 1
+pub const ERR_HOTKEY: u64 = 2
+pub const ERR_WRITE: u64 = 3
+pub const ERR_POLL: u64 = 4
+
+const ENGINE_WAKE_NS: u64 = 20_000_000
+const ENGINE_SETTLE_MS: i64 = 250
+const ENGINE_RESCAN_NS: u64 = 1_000_000_000
+const ENGINE_RETRY_SLEEP_MS: i64 = 20
+const ENGINE_EMPTY_RESCAN_NS: u64 = 200_000_000
+
+/// Everything shared between the UI thread and the engine thread. Plain numeric fields only,
+/// so the whole block can live in a `Shared<Mutex<...>>`.
+pub struct EngineState {
+    // UI -> engine requests.
+    pub want_active: bool = false
+    pub cps: u64 = DEFAULT_CPS
+    pub button: u16 = 272
+    pub hotkey: u16 = 66
+    /// Incremented by the UI to ask the engine to (re)open uinput and hotkey devices.
+    pub device_gen: u64 = 0
+    pub stop: bool = false
+    // Engine -> UI status.
+    pub status: u64 = STATUS_STARTING
+    pub error_kind: u64 = ERR_NONE
+    pub error_code: u64 = 0
+    pub engine_active: bool = false
+    pub clicks: u64 = 0
+    pub started_ns: u64 = 0
+    pub stopped_ns: u64 = 0
+    pub burst_seq: u64 = 0
+    pub devices: u64 = 0
+}
+
+pub struct EngineArgs {
+    pub shared: std.sync.Shared<std.sync.Mutex<EngineState>>
+    /// Optional explicit evdev path (UTF-8 bytes) for tests/diagnostics; empty means auto-detect.
+    pub explicit_path: [u8; 96] = [0; 96]
+    pub explicit_len: u64 = 0
+}
+
+@derive(Copy)
+struct EngineConfig {
+    want_active: bool
+    cps: u64
+    button: u16
+    hotkey: u16
+    device_gen: u64
+    stop: bool
+}
+
+fn read_engine_config(shared: std.sync.Shared<std.sync.Mutex<EngineState>>) -> EngineConfig {
+    std.sync.Shared.with_mutex(shared, { mut e => EngineConfig {
+        want_active: e.want_active
+        cps: e.cps
+        button: e.button
+        hotkey: e.hotkey
+        device_gen: e.device_gen
+        stop: e.stop
+    } })
+}
+
+/// Emit one click transition, returning 0 on success or the errno code on failure.
+priv fn emit_code(fd: i32, button: u16, pressed: bool) -> i32 needs { std.os.Libc } {
+    try { emit_click(fd, button, pressed)?; 0 } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+/// Thread entry point. Ambient services are the stateless shareable ones supplied by main.
+pub fn engine_thread(move args: EngineArgs) needs { LinuxSys, std.os.Libc, std.sys.Clock } {
+    engine_loop(move args)
+}
+
+priv fn engine_loop(move args: EngineArgs) needs { LinuxSys, std.os.Libc, std.sys.Clock } {
+    let EngineArgs { shared, explicit_path, explicit_len } = move args
+    defer std.sync.Shared.release_mutex(move shared)
+    let explicit = if explicit_len > 0 && explicit_len <= 96 {
+        std.text.from_utf8_slice(explicit_path[0..explicit_len]) ?? ""
+    } else {
+        ""
+    }
+    let use_explicit = explicit.len() > 0
+
+    let c = Clicker.new(timing_for(DEFAULT_CPS))
+    let devices = DeviceSet.new()
+    let mouse_fd: i32 = -1
+    let pressed_button: u16 = DEFAULT_BUTTON.code
+    let ready = false
+    let applied_gen = u64.MAX
+    let applied_hotkey: u16 = 0
+    let current_cps = DEFAULT_CPS
+    let next_rescan: u64 = 0
+
+    loop {
+        let cfg = read_engine_config(shared)
+        if cfg.stop { break }
+
+        // ---- Device setup / reconfiguration ----
+        if cfg.device_gen != applied_gen || cfg.hotkey != applied_hotkey {
+            let teardown_ns = std.sys.Clock.now()
+            if c.active {
+                let held = c.toggle_off()
+                if held && mouse_fd >= 0 {
+                    let _ = emit_code(mouse_fd, pressed_button, false)
+                }
+            }
+            if mouse_fd >= 0 {
+                finish_mouse(mouse_fd, pressed_button, false)
+                std.sys.close_raw(mouse_fd)
+                mouse_fd = -1
+            }
+            devices.close_all()
+            ready = false
+            applied_gen = cfg.device_gen
+            applied_hotkey = cfg.hotkey
+            c = Clicker.new(timing_for(cfg.cps))
+            current_cps = cfg.cps
+            pressed_button = cfg.button
+            next_rescan = 0
+            std.sync.Shared.with_mutex(shared, { mut e => {
+                e.want_active = false
+                e.engine_active = false
+                e.clicks = 0
+                e.started_ns = 0
+                e.stopped_ns = teardown_ns
+                e.status = STATUS_STARTING
+                e.error_kind = ERR_NONE
+                e.error_code = 0
+                e.devices = 0
+            } })
+
+            let open_err: i32 = 0
+            let opened_fd = try { open_mouse()? } catch {
+                std.os.Errno { code } => {
+                    open_err = code
+                    -1
+                },
+            }
+            if opened_fd < 0 {
+                std.sync.Shared.with_mutex(shared, { mut e => {
+                    e.status = STATUS_ERROR
+                    e.error_kind = ERR_UINPUT
+                    e.error_code = open_err.to_u64()
+                    e.want_active = false
+                    e.engine_active = false
+                } })
+                continue
+            }
+            mouse_fd = opened_fd
+            // Let the compositor open the new virtual mouse before the first click.
+            std.sys.Clock.sleep(std.time.millis(ENGINE_SETTLE_MS))
+
+            let after = read_engine_config(shared)
+            if after.stop || after.device_gen != cfg.device_gen || after.hotkey != cfg.hotkey {
+                finish_mouse(mouse_fd, pressed_button, false)
+                std.sys.close_raw(mouse_fd)
+                mouse_fd = -1
+                continue
+            }
+
+            let opened_count: u64 = 0
+            let denied_count: u64 = 0
+            let explicit_err: i32 = 0
+            if use_explicit {
+                let ok = try { devices.add_explicit(explicit)?; true } catch {
+                    std.os.Errno { code } => {
+                        explicit_err = code
+                        false
+                    },
+                }
+                if ok { opened_count = 1 }
+            } else {
+                let scan = rescan_keyboards(mut devices, is_mouse_button(cfg.hotkey))
+                opened_count = scan.opened
+                denied_count = scan.denied
+            }
+            let _ = denied_count
+            let _ = explicit_err
+            if opened_count == 0 {
+                let code: i32 = if use_explicit { explicit_err }
+                    else if denied_count > 0 { std.os.EACCES }
+                    else { std.os.ENOENT }
+                finish_mouse(mouse_fd, pressed_button, false)
+                std.sys.close_raw(mouse_fd)
+                mouse_fd = -1
+                devices.close_all()
+                std.sync.Shared.with_mutex(shared, { mut e => {
+                    e.status = STATUS_ERROR
+                    e.error_kind = ERR_HOTKEY
+                    e.error_code = code.to_u64()
+                    e.want_active = false
+                    e.engine_active = false
+                    e.devices = 0
+                } })
+                continue
+            }
+
+            ready = true
+            next_rescan = std.sys.Clock.now().saturating_add(ENGINE_RESCAN_NS)
+            let device_count = devices.len()
+            std.sync.Shared.with_mutex(shared, { mut e => {
+                e.status = STATUS_READY
+                e.error_kind = ERR_NONE
+                e.error_code = 0
+                e.devices = device_count
+                e.engine_active = false
+            } })
+            continue
+        }
+
+        if !ready {
+            // Previous setup failed; wait for Retry (device_gen bump) or a stop request.
+            std.sys.Clock.sleep(std.time.millis(ENGINE_RETRY_SLEEP_MS))
+            continue
+        }
+
+        // ---- Live settings ----
+        let now = std.sys.Clock.now()
+        if current_cps != cfg.cps {
+            current_cps = cfg.cps
+            c.timing = timing_for(cfg.cps)
+            if c.active { c.next_ns = now }
+        }
+
+        if cfg.want_active && !c.active {
+            c.toggle_on(now)
+            pressed_button = cfg.button
+            std.sync.Shared.with_mutex(shared, { mut e => {
+                e.engine_active = true
+                e.clicks = 0
+                e.started_ns = now
+                e.stopped_ns = 0
+            } })
+        }
+
+        if !cfg.want_active && c.active {
+            let held = c.toggle_off()
+            let write_err: i32 = 0
+            if held {
+                write_err = emit_code(mouse_fd, pressed_button, false)
+            }
+            let clicks_now = c.clicks
+            std.sync.Shared.with_mutex(shared, { mut e => {
+                e.engine_active = false
+                e.clicks = clicks_now
+                e.stopped_ns = now
+                e.burst_seq += 1
+            } })
+            if write_err != 0 {
+                finish_mouse(mouse_fd, pressed_button, false)
+                std.sys.close_raw(mouse_fd)
+                mouse_fd = -1
+                devices.close_all()
+                ready = false
+                std.sync.Shared.with_mutex(shared, { mut e => {
+                    e.status = STATUS_ERROR
+                    e.error_kind = ERR_WRITE
+                    e.error_code = write_err.to_u64()
+                    e.want_active = false
+                    e.engine_active = false
+                    e.devices = 0
+                } })
+            }
+            continue
+        }
+
+        // ---- Click schedule ----
+        if c.active {
+            c.realign_if_late(now)
+            if c.due(now) is .Some(phase) {
+                let down = phase is .Press
+                let button = if down { cfg.button } else { pressed_button }
+                let write_err = emit_code(mouse_fd, button, down)
+                if write_err != 0 {
+                    let was_pressed = c.pressed
+                    let _ = c.toggle_off()
+                    finish_mouse(mouse_fd, pressed_button, was_pressed)
+                    std.sys.close_raw(mouse_fd)
+                    mouse_fd = -1
+                    devices.close_all()
+                    ready = false
+                    let clicks_now = c.clicks
+                    let stopped = std.sys.Clock.now()
+                    std.sync.Shared.with_mutex(shared, { mut e => {
+                        e.status = STATUS_ERROR
+                        e.error_kind = ERR_WRITE
+                        e.error_code = write_err.to_u64()
+                        e.want_active = false
+                        e.engine_active = false
+                        e.clicks = clicks_now
+                        e.stopped_ns = stopped
+                        e.burst_seq += 1
+                        e.devices = 0
+                    } })
+                    continue
+                }
+                if down { pressed_button = cfg.button }
+                c.mark(phase)
+                if down {
+                    let clicks_now = c.clicks
+                    std.sync.Shared.with_mutex(shared, { mut e => e.clicks = clicks_now })
+                }
+                continue
+            }
+        }
+
+        // ---- Hotkey hotplug scan ----
+        if now >= next_rescan {
+            if !use_explicit {
+                let _ = rescan_keyboards(mut devices, is_mouse_button(cfg.hotkey))
+            }
+            next_rescan = now.saturating_add(ENGINE_RESCAN_NS)
+            let count = devices.len()
+            std.sync.Shared.with_mutex(shared, { mut e => e.devices = count })
+        }
+
+        // ---- Wait for hotkey input, click deadlines, or UI changes ----
+        let target = now.saturating_add(ENGINE_WAKE_NS)
+        if next_rescan < target { target = next_rescan }
+        if c.active && c.next_ns < target { target = c.next_ns }
+        let budget = target.saturating_sub(now)
+        let timeout_ms = (budget / 1_000_000).to_i32()
+        let pfds = devices.poll_list()
+        if poll_fds(mut pfds, timeout_ms) is .None {
+            let was_pressed = c.pressed
+            let _ = c.toggle_off()
+            if mouse_fd >= 0 {
+                finish_mouse(mouse_fd, pressed_button, was_pressed)
+                std.sys.close_raw(mouse_fd)
+                mouse_fd = -1
+            }
+            devices.close_all()
+            ready = false
+            let clicks_now = c.clicks
+            let stopped = std.sys.Clock.now()
+            std.sync.Shared.with_mutex(shared, { mut e => {
+                e.status = STATUS_ERROR
+                e.error_kind = ERR_POLL
+                e.error_code = 0
+                e.want_active = false
+                e.engine_active = false
+                e.clicks = clicks_now
+                e.stopped_ns = stopped
+                e.burst_seq += 1
+                e.devices = 0
+            } })
+            continue
+        }
+
+        let presses = devices.handle_ready(pfds, cfg.hotkey)
+        let count = devices.len()
+        if count == 0 {
+            next_rescan = std.sys.Clock.now().saturating_add(ENGINE_EMPTY_RESCAN_NS)
+        }
+        std.sync.Shared.with_mutex(shared, { mut e => e.devices = count })
+
+        let toggled = 0
+        while toggled < presses {
+            std.sync.Shared.with_mutex(shared, { mut e => e.want_active = !e.want_active })
+            toggled += 1
+        }
+    }
+
+    // Final cleanup (also handles stop while active).
+    if c.active {
+        let held = c.toggle_off()
+        if held && mouse_fd >= 0 {
+            let _ = emit_code(mouse_fd, pressed_button, false)
+        }
+    }
+    if mouse_fd >= 0 {
+        finish_mouse(mouse_fd, pressed_button, false)
+        std.sys.close_raw(mouse_fd)
+    }
+    devices.close_all()
+}

@@ -1,0 +1,539 @@
+/// autoclicker: a Wayland-friendly autoclicker in Blood.
+///
+/// A configurable evdev key toggles clicking; a virtual uinput mouse emits the clicks.
+/// Both interfaces sit below the Wayland compositor, so no compositor-specific protocol
+/// or X11 emulation is involved.
+namespace clickway2fast
+
+pub const VERSION: str = "0.1.0"
+
+const RESCAN_NS: u64 = 1_000_000_000
+const DEVICE_SETTLE_MS: i64 = 250
+
+@derive(Copy, std.Eq)
+pub enum Action {
+    Gui
+    Daemon
+    Run
+    Help
+    Version
+    ListKeys
+    SelfTest { seconds: u64 }
+}
+
+pub struct Config {
+    pub hotkey: Hotkey
+    pub button: ButtonSpec
+    pub cps: u64
+    pub devices: Vec<str>
+    pub action: Action
+}
+
+pub struct UsageError {
+    pub message: str
+}
+
+@derive(Copy)
+pub struct ExitState {
+    pub pressed: bool
+    pub code: u8
+}
+
+pub fn help_text() -> str {
+    """
+clickway2fast - an autoclicker for KDE Plasma 6 on Wayland
+
+USAGE:
+    clickway2fast [OPTIONS]
+
+OPTIONS:
+    --cps N            Initial clicks per second, 1..=100 (default: 20).
+                       The GUI has presets 1 / 5 / 10 / 20 / 50 / 100 and a typed CPS box.
+    --button BUTTON    Initial mouse button: left, right, middle, side, extra,
+                       forward, back, task (default: left).
+    -h, --help         Show this help.
+    -V, --version      Show the version.
+
+HOW IT WORKS:
+    The global toggle shortcut is owned by KDE through the XDG GlobalShortcuts
+    portal. Click "Change" in the app to open KDE's shortcut dialog,
+    or edit it in System Settings -> Shortcuts -> clickway2fast. No root or
+    password is needed to change the shortcut.
+
+    Mouse clicks are emitted by the small system helper cw2f-helper, which
+    only opens /dev/uinput (it never reads keyboards or evdev). Check it with:
+
+        systemctl status cw2f-helper
+
+    The GUI talks to the helper over /run/cw2f/control.sock.
+
+EXAMPLES:
+    clickway2fast                       # open the GUI
+    clickway2fast --cps 50 --button right  # different defaults
+"""
+}
+
+/// Build the default configuration.
+pub fn default_config() -> Config {
+    Config {
+        hotkey: DEFAULT_HOTKEY,
+        button: DEFAULT_BUTTON,
+        cps: DEFAULT_CPS,
+        devices: [],
+        action: .Gui,
+    }
+}
+
+/// Split "--name=value" into ("--name", "value", true); otherwise ("arg", "", false).
+priv fn split_eq(arg: str) -> (str, str, bool) {
+    let eq = arg.find("=") ?? u64.MAX
+    if eq == u64.MAX { return (arg.clone(), "", false) }
+    let left = arg[..eq].clone()
+    let right = arg[eq + 1..].clone()
+    (left, right, true)
+}
+
+/// Parse command-line arguments (without the program name).
+pub fn parse_args(args: [str]) -> Config fails { UsageError } {
+    let cfg = default_config()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            cfg.action = .Help
+            i += 1
+            continue
+        }
+        if arg == "-V" || arg == "--version" {
+            cfg.action = .Version
+            i += 1
+            continue
+        }
+        if arg == "--list-keys" {
+            cfg.action = .ListKeys
+            i += 1
+            continue
+        }
+        if arg == "--cli" {
+            cfg.action = .Run
+            i += 1
+            continue
+        }
+        if arg == "--gui" {
+            cfg.action = .Gui
+            i += 1
+            continue
+        }
+        if arg == "--daemon" {
+            cfg.action = .Daemon
+            i += 1
+            continue
+        }
+        // Native UI host flags for headless rendering (`--headless-render out.png --frames N`).
+        // The host reads them from the process command line; skip their values here.
+        if arg == "--headless-daemon" {
+            i += 1
+            continue
+        }
+        if arg == "--headless-render" || arg == "--frames" {
+            i += 2
+            continue
+        }
+        let parts = split_eq(arg)
+        let flag = parts.0
+        let inline = parts.1
+        let has_inline = parts.2
+        if flag == "--hotkey" || flag == "--button" || flag == "--cps" || flag == "--device" || flag == "--self-test" {
+            let value = if has_inline {
+                inline
+            } else {
+                i += 1
+                if i >= args.len() {
+                    fail UsageError { message: "missing value for $flag (try --help)" }
+                }
+                args[i].clone()
+            }
+            if flag == "--hotkey" {
+                match parse_hotkey(value) {
+                    .Some(h) => cfg.hotkey = h,
+                    .None => fail UsageError { message: "unknown hotkey '$value' (try --list-keys)" },
+                }
+            } else if flag == "--button" {
+                match parse_button(value) {
+                    .Some(b) => cfg.button = b,
+                    .None => fail UsageError { message: "unknown mouse button '$value' (use left, right, middle, side, extra, forward, back, or task)" },
+                }
+            } else if flag == "--cps" {
+                let n = std.num.parse_u64(value) ?? 0
+                if n < MIN_CPS || n > MAX_CPS {
+                    fail UsageError { message: "invalid --cps '$value' (expected ${MIN_CPS}..=${MAX_CPS})" }
+                }
+                cfg.cps = n
+            } else if flag == "--device" {
+                if value.is_empty() {
+                    fail UsageError { message: "empty path for --device" }
+                }
+                cfg.devices.push(value)
+            } else if flag == "--self-test" {
+                let n = std.num.parse_u64(value) ?? 0
+                if n == 0 || n > MAX_SELF_TEST_SECONDS {
+                    fail UsageError { message: "invalid --self-test '$value' (expected 1..=${MAX_SELF_TEST_SECONDS} seconds)" }
+                }
+                cfg.action = .SelfTest { seconds: n }
+            }
+            i += 1
+            continue
+        }
+        if arg.starts_with("-") {
+            fail UsageError { message: "unknown option '$arg' (try --help)" }
+        }
+        fail UsageError { message: "unexpected argument '$arg' (try --help)" }
+    }
+    if cfg.devices.len() > 0 && cfg.action is .Gui {
+        cfg.action = .Run
+    }
+    let clicking = match cfg.action {
+        .Gui => true,
+        .Run => true,
+        .SelfTest(_) => true,
+        _ => false,
+    }
+    if clicking && cfg.hotkey.code == cfg.button.code {
+        fail UsageError { message: "hotkey ${cfg.hotkey.name} and click button ${cfg.button.name} are both code ${cfg.hotkey.code}; choose a different --hotkey so clicks cannot toggle themselves" }
+    }
+    cfg
+}
+
+/// Write to stdout, ignoring a closed pipe.
+priv fn out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn errln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn report_uinput_error(code: i32) needs { std.sys.Stdio } {
+    errln("clickway2fast: cannot set up the virtual mouse through /dev/uinput: ${errno_text(code)}")
+    if code == std.os.EACCES || code == std.os.EPERM {
+        errln("  Permission denied. Run once: sudo ./scripts/setup-permissions.sh")
+        errln("  Then log out and back in if access is still denied.")
+    } else if code == std.os.ENOENT {
+        errln("  /dev/uinput is missing. Try: sudo modprobe uinput")
+    }
+}
+
+/// Emit one click transition, reporting a uinput write error instead of failing.
+priv fn try_emit(fd: i32, button: u16, pressed: bool) -> bool needs { std.sys.Stdio, std.os.Libc } {
+    let ok = try { emit_click(fd, button, pressed)?; true } catch {
+        std.os.Errno { code } => {
+            errln("clickway2fast: writing to the virtual mouse failed: ${errno_text(code)}")
+            false
+        },
+    }
+    ok
+}
+
+/// Open the hotkey devices: explicit --device paths, or auto-detected keyboards.
+priv fn setup_hotkey_devices(cfg: Config, mut devices: DeviceSet) -> bool needs { std.sys.Stdio, std.os.Libc } {
+    if cfg.devices.len() > 0 {
+        for i in 0..cfg.devices.len() {
+            let path = cfg.devices[i]
+            let ok = try { devices.add_explicit(path)?; true } catch {
+                std.os.Errno { code } => {
+                    errln("clickway2fast: cannot open hotkey device '$path': ${errno_text(code)}")
+                    if code == std.os.EACCES || code == std.os.EPERM {
+                        errln("  Permission denied. Run once: sudo ./scripts/setup-permissions.sh")
+                        errln("  Then reconnect the device or log out and back in.")
+                    }
+                    false
+                },
+            }
+            if !ok { return false }
+        }
+        return true
+    }
+    let scan = rescan_keyboards(mut devices, is_mouse_button(cfg.hotkey.code))
+    if scan.opened == 0 {
+        errln("clickway2fast: could not open any input device for the toggle hotkey.")
+        if scan.denied > 0 {
+            errln("  ${scan.denied} input device(s) were permission-denied. Run once:")
+            errln("    sudo ./scripts/setup-permissions.sh")
+            errln("  Then reconnect your keyboard/mouse or log out and back in.")
+        } else {
+            errln("  No matching input devices were found under /dev/input.")
+            errln("  Check that /proc/bus/input/devices lists a keyboard with a kbd handler")
+            errln("  (or a mouse with a mouse handler when the hotkey is a BTN_* button).")
+        }
+        return false
+    }
+    if scan.denied > 0 {
+        errln("clickway2fast: warning: ${scan.denied} input device(s) were permission-denied.")
+        errln("  If the hotkey does not respond, run: sudo ./scripts/setup-permissions.sh")
+    }
+    true
+}
+
+priv fn print_banner(cfg: Config, device_count: u64) needs { std.sys.Stdio } {
+    let t = timing_for(cfg.cps)
+    out("clickway2fast ${VERSION} - legacy direct-device mode\n")
+    out("  toggle hotkey : ${cfg.hotkey.name} (code ${cfg.hotkey.code})\n")
+    out("  click button  : ${cfg.button.name} (${cfg.button.label}, code ${cfg.button.code})\n")
+    out("  rate          : ${cfg.cps} CPS (${format_period_ms(t.period_ns)} ms per click)\n")
+    out("  hotkey devices: ${device_count}\n")
+}
+
+/// Emit clicks at the requested rate for `seconds`, without hotkey input.
+priv fn run_self_test(fd: i32, cfg: Config, seconds: u64) -> ExitState needs { std.sys.Stdio, std.sys.Clock, std.os.Libc, LinuxSys } {
+    let duration_ns = seconds.saturating_mul(1_000_000_000)
+    let c = Clicker.new(timing_for(cfg.cps))
+    let start = std.sys.Clock.now()
+    let end = start.saturating_add(duration_ns)
+    c.toggle_on(start)
+    out("Self-test: clicking ${cfg.button.name} at ${cfg.cps} CPS for ${seconds} s (no hotkey needed)\n")
+    let now = start
+    let failed = false
+    loop {
+        if now >= end { break }
+        c.realign_if_late(now)
+        if c.due(now) is .Some(phase) {
+            let down = phase is .Press
+            if !try_emit(fd, cfg.button.code, down) {
+                failed = true
+                break
+            }
+            c.mark(phase)
+            continue
+        }
+        let next = if c.next_ns < end { c.next_ns } else { end }
+        let budget = next.saturating_sub(now)
+        let timeout_ms = (budget / 1_000_000).to_i32()
+        let pfds: Vec<PollFd> = []
+        if poll_fds(mut pfds, timeout_ms) is .None {
+            errln("clickway2fast: poll failed during self-test")
+            failed = true
+            break
+        }
+        now = std.sys.Clock.now()
+    }
+    let elapsed = std.sys.Clock.now().saturating_sub(start)
+    if failed {
+        return ExitState { pressed: c.pressed, code: 1 }
+    }
+    let rate = format_rate(c.clicks, elapsed)
+    let elapsed_ms = elapsed / 1_000_000
+    let enough = c.clicks.saturating_mul(1_000_000_000) >= cfg.cps.saturating_mul(duration_ns)
+    let verdict = if enough { "PASS" } else { "FAIL" }
+    out("Self-test: ${c.clicks} clicks in ${elapsed_ms} ms = ${rate} CPS (target ${cfg.cps} CPS) ${verdict}\n")
+    ExitState { pressed: c.pressed, code: if enough { 0 } else { 1 } }
+}
+
+/// The interactive toggle loop.
+priv fn run_hotkey_session(fd: i32, cfg: Config, mut devices: DeviceSet) -> ExitState needs { std.sys.Stdio, std.sys.Clock, std.os.Libc, LinuxSys } {
+    let auto_mode = cfg.devices.len() == 0
+    let include_mice = is_mouse_button(cfg.hotkey.code)
+    let c = Clicker.new(timing_for(cfg.cps))
+    let next_rescan = std.sys.Clock.now().saturating_add(RESCAN_NS)
+    let warned_empty = false
+    out("Ready. Press ${cfg.hotkey.name} to start/stop clicking. Ctrl-C quits.\n")
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= next_rescan {
+            if auto_mode {
+                let scan = rescan_keyboards(mut devices, include_mice)
+                if scan.opened > 0 {
+                    out("Hotkey devices connected; listening on ${devices.len()} device(s).\n")
+                    warned_empty = false
+                }
+            }
+            next_rescan = now.saturating_add(RESCAN_NS)
+        }
+        if c.active {
+            c.realign_if_late(now)
+            if c.due(now) is .Some(phase) {
+                let down = phase is .Press
+                if !try_emit(fd, cfg.button.code, down) {
+                    return ExitState { pressed: c.pressed, code: 1 }
+                }
+                c.mark(phase)
+                continue
+            }
+        }
+        if !auto_mode && devices.len() == 0 {
+            errln("clickway2fast: all hotkey devices closed")
+            return ExitState { pressed: c.pressed, code: 1 }
+        }
+        if auto_mode && devices.len() == 0 && !warned_empty {
+            errln("clickway2fast: no hotkey devices available; waiting for a keyboard...")
+            warned_empty = true
+        }
+        let budget = c.wait_budget_ns(now, next_rescan)
+        let timeout_ms = (budget / 1_000_000).to_i32()
+        let pfds = devices.poll_list()
+        let ready = poll_fds(mut pfds, timeout_ms)
+        if ready is .None {
+            errln("clickway2fast: poll failed")
+            return ExitState { pressed: c.pressed, code: 1 }
+        }
+        let presses = devices.handle_ready(pfds, cfg.hotkey.code)
+        if presses > 0 {
+            for _ in 0..presses {
+                let t = std.sys.Clock.now()
+                if c.active {
+                    let held = c.toggle_off()
+                    if held {
+                        if !try_emit(fd, cfg.button.code, false) {
+                            return ExitState { pressed: true, code: 1 }
+                        }
+                    }
+                    let elapsed_ms = t.saturating_sub(c.started_ns) / 1_000_000
+                    out("[OFF] stopped after ${c.clicks} clicks in ${elapsed_ms} ms\n")
+                } else {
+                    c.toggle_on(t)
+                    out("[ON]  clicking ${cfg.button.name} at ${cfg.cps} CPS - press ${cfg.hotkey.name} to stop\n")
+                }
+            }
+        }
+    }
+}
+
+fn run(cfg: Config) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.os.Libc, LinuxSys } {
+    let opened = try { open_mouse()? } catch {
+        std.os.Errno { code } => {
+            report_uinput_error(code)
+            -1
+        },
+    }
+    if opened < 0 { return 1 }
+    let fd = opened
+    defer std.sys.close_raw(fd)
+    // Give the compositor a moment to open the new virtual device before the first click.
+    std.sys.Clock.sleep(std.time.millis(DEVICE_SETTLE_MS))
+    let exit = ExitState { pressed: false, code: 0 }
+    if cfg.action is .SelfTest(seconds) {
+        exit = run_self_test(fd, cfg, seconds)
+    } else {
+        let devices = DeviceSet.new()
+        if !setup_hotkey_devices(cfg, mut devices) {
+            devices.close_all()
+            finish_mouse(fd, cfg.button.code, false)
+            return 1
+        }
+        print_banner(cfg, devices.len())
+        exit = run_hotkey_session(fd, cfg, mut devices)
+        devices.close_all()
+    }
+    finish_mouse(fd, cfg.button.code, exit.pressed)
+    exit.code
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    provide { LinuxSys, std.os.Libc, ui.WindowHost, NativeSys } {
+        let args = std.os.args()
+        let cfg = try { parse_args(args)? } catch {
+            UsageError { message } => {
+                std.sys.Stdio.eprintln("clickway2fast: $message")
+                std.sys.Stdio.eprintln("Try 'clickway2fast --help' for usage.")
+                return 2
+            },
+        }
+        match cfg.action {
+            .Help => {
+                out(help_text())
+                0
+            },
+            .Version => {
+                out("clickway2fast ${VERSION}\n")
+                0
+            },
+            .ListKeys => {
+                out(keys_help())
+                0
+            },
+            .Gui => run_gui(cfg),
+            .Daemon => run_daemon(),
+            .Run => run(cfg),
+            .SelfTest(_) => run(cfg),
+        }
+    }
+}
+
+test "default config opens the GUI with 20 CPS, F8 toggle, left click" {
+    let empty: [str] = []
+    let cfg = parse_args(empty)?
+    assert cfg.action is .Gui
+    assert cfg.hotkey.code == 66 && cfg.hotkey.name == "F8"
+    assert cfg.button.code == 272 && cfg.button.name == "left"
+    assert cfg.cps == 20
+    assert cfg.devices.len() == 0
+}
+
+test "cli, gui, device, and headless host flags" {
+    let cli = parse_args(["--cli"])?
+    assert cli.action is .Run
+    let gui = parse_args(["--cli", "--gui"])?
+    assert gui.action is .Gui
+    // Explicit --device implies the terminal front end.
+    let fifo = parse_args(["--device", "/tmp/fake-evdev"])?
+    assert fifo.action is .Run && fifo.devices.len() == 1
+    // Hidden UI host flags for headless rendering are accepted and skipped.
+    let preview = parse_args(["--hotkey", "F9", "--headless-render", "/tmp/out.png", "--frames", "2"])?
+    assert preview.action is .Gui && preview.hotkey.code == 67
+}
+
+test "parse options in separate and equals forms" {
+    let cfg = parse_args(["--hotkey", "F9", "--cps=25", "--button", "right", "--device", "/dev/input/event3", "--device=/dev/input/event4"])?
+    assert cfg.hotkey.code == 67 && cfg.hotkey.name == "F9"
+    assert cfg.button.code == 273
+    assert cfg.cps == 25
+    assert cfg.devices.len() == 2
+    assert cfg.devices[0] == "/dev/input/event3" && cfg.devices[1] == "/dev/input/event4"
+}
+
+test "parse self-test, help, version, list-keys" {
+    let st = parse_args(["--self-test", "3", "--cps", "50"])?
+    assert st.action is .SelfTest(3) && st.cps == 50
+    let st_eq = parse_args(["--self-test=1"])?
+    assert st_eq.action is .SelfTest(1)
+    assert (parse_args(["--help"])?).action is .Help
+    assert (parse_args(["-h"])?).action is .Help
+    assert (parse_args(["--version"])?).action is .Version
+    assert (parse_args(["-V"])?).action is .Version
+    assert (parse_args(["--list-keys"])?).action is .ListKeys
+}
+
+test "reject bad options" {
+    let bad: [str] = ["--cps"]
+    let missing = try { let _ = parse_args(bad)?; false } catch { UsageError { .. } => true }
+    assert missing
+    let zero = try { let _ = parse_args(["--cps", "0"])?; false } catch { UsageError { .. } => true }
+    assert zero
+    let huge = try { let _ = parse_args(["--cps", "101"])?; false } catch { UsageError { .. } => true }
+    assert huge
+    assert (parse_args(["--cps", "100"])?).cps == 100
+    let bad_key = try { let _ = parse_args(["--hotkey", "notakey"])?; false } catch { UsageError { .. } => true }
+    assert bad_key
+    let bad_button = try { let _ = parse_args(["--button", "F8"])?; false } catch { UsageError { .. } => true }
+    assert bad_button
+    let unknown = try { let _ = parse_args(["--bogus"])?; false } catch { UsageError { .. } => true }
+    assert unknown
+    let positional = try { let _ = parse_args(["extra"])?; false } catch { UsageError { .. } => true }
+    assert positional
+    let zero_test = try { let _ = parse_args(["--self-test", "0"])?; false } catch { UsageError { .. } => true }
+    assert zero_test
+}
+
+test "reject hotkey equal to click button" {
+    let same_button = try { let _ = parse_args(["--hotkey", "BTN_LEFT"])?; false } catch { UsageError { .. } => true }
+    assert same_button
+    let same_numeric = try { let _ = parse_args(["--hotkey", "273", "--button", "right"])?; false } catch { UsageError { .. } => true }
+    assert same_numeric
+    // Different buttons are fine.
+    let ok = parse_args(["--hotkey", "BTN_SIDE", "--button", "left"])?
+    assert ok.hotkey.code == 275 && ok.button.code == 272
+    // Same code allowed only for informational actions.
+    let info = parse_args(["--help", "--hotkey", "BTN_LEFT"])?
+    assert info.action is .Help
+}

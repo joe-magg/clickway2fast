@@ -1,0 +1,41 @@
+/// FFI boundary to `native/bridge.c`: Unix-socket transport for cw2f-helper and the
+/// XDG GlobalShortcuts portal (KDE Plasma 6) client.
+namespace clickway2fast
+
+pub extern service NativeSys {
+    /// Create the daemon socket (`CW2F_SOCKET` or `/run/cw2f/control.sock`).
+    fn listen_socket(mode: i32) -> i32 = "ac_unix_listen"
+    /// Accept a pending client, restricted to the active local seat's UID. Returns fd or -errno.
+    fn accept_client(listen_fd: i32) -> i32 = "ac_unix_accept"
+    /// Connect to the daemon socket. Returns a non-blocking fd or -errno.
+    fn connect_helper() -> i32 = "ac_unix_connect"
+
+    /// Start the portal thread: Register(app_id), CreateSession, BindShortcuts.
+    fn portal_start(app_id: std.ffi.CStr, shortcut_id: std.ffi.CStr, description: std.ffi.CStr, preferred: std.ffi.CStr) -> i32 = "ac_portal_start"
+    /// Number of GlobalShortcuts.Activated signals since the last call.
+    fn portal_take_toggles() -> u64 = "ac_portal_take_toggles"
+    /// 0 = starting, 1 = ready, 2 = error.
+    fn portal_status() -> i32 = "ac_portal_status"
+    fn portal_error() -> i32 = "ac_portal_error"
+    /// Ask KDE to open its shortcut configuration dialog. Returns 0 if queued.
+    fn portal_configure() -> i32 = "ac_portal_configure"
+    /// Copy the current KDE trigger description into `buf`; returns byte length.
+    fn portal_trigger(mut buf: [u8]) -> i32 = "ac_portal_trigger"
+}
+
+/// Identifiers used by KDE's shortcut settings. Keep the desktop file id in sync with APP_ID.
+pub const APP_ID: str = "io.github.joe-magg.clickway2fast"
+pub const SHORTCUT_ID: str = "toggle"
+pub const SHORTCUT_DESCRIPTION: str = "Toggle clickway2fast"
+pub const DEFAULT_SHORTCUT: str = "F8"
+
+pub const DEFAULT_SOCKET: str = "/run/cw2f/control.sock"
+
+pub fn portal_begin() -> i32 needs { NativeSys } {
+    NativeSys.portal_start(
+        c"io.github.joe-magg.clickway2fast",
+        c"toggle",
+        c"Toggle clickway2fast",
+        c"F8",
+    )
+}

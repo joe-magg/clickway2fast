@@ -1,0 +1,71 @@
+/// Linux input ABI pieces that Blood's std does not expose directly.
+///
+/// Wayland has no global input API for ordinary clients, so the autoclicker works
+/// below the compositor: it reads keyboard events from evdev and injects mouse
+/// button events through a virtual uinput device.
+namespace clickway2fast
+
+pub const EV_SYN: u16 = 0
+pub const EV_KEY: u16 = 1
+pub const EV_REL: u16 = 2
+pub const SYN_REPORT: u16 = 0
+pub const REL_X: u16 = 0
+pub const REL_Y: u16 = 1
+
+/// `struct input_event` on 64-bit Linux: timeval (16) + type (2) + code (2) + value (4).
+pub const EVENT_BYTES: u64 = 24
+
+pub const POLLIN: i16 = 1
+pub const POLLERR: i16 = 8
+pub const POLLHUP: i16 = 16
+pub const POLLNVAL: i16 = 32
+
+/// uinput ioctls from <linux/uinput.h>.
+pub const UI_SET_EVBIT: u64 = 0x40045564
+pub const UI_SET_KEYBIT: u64 = 0x40045565
+pub const UI_SET_RELBIT: u64 = 0x40045566
+pub const UI_DEV_CREATE: u64 = 0x5501
+pub const UI_DEV_DESTROY: u64 = 0x5502
+
+pub const EVDEV_OPEN_FLAGS: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+pub const UINPUT_OPEN_FLAGS: i32 = std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+
+/// C `struct pollfd`.
+@repr(C) @derive(Copy)
+pub struct PollFd {
+    pub fd: i32
+    pub events: i16
+    pub revents: i16
+}
+
+/// `ioctl` taking an integer/pointer third argument, plus `poll` over a dynamic fd list.
+/// `std.os.Libc.ioctl` only accepts a `SockValue` pointer, which cannot express the
+/// integer arguments of `UI_SET_EVBIT`/`UI_SET_KEYBIT`/`UI_DEV_CREATE`.
+shareable extern service LinuxSys {
+    fn ioctl(fd: i32, request: u64, arg: u64) -> i32 fails { std.os.Errno } = "ioctl"
+    // A `[PollFd]` argument lowers to (ptr, len), which matches C's
+    // `int poll(struct pollfd *fds, nfds_t nfds, int timeout)` exactly. Do not add an
+    // explicit nfds parameter: it would shift the timeout into the wrong register/argument.
+    fn poll(mut fds: [PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+}
+
+/// Run an ioctl, turning a negative return into the errno failure.
+pub fn ctl(fd: i32, request: u64, arg: u64) needs { LinuxSys } fails { std.os.Errno } {
+    let _ = LinuxSys.ioctl(fd, request, arg)?
+}
+
+/// Poll `fds`, retrying on EINTR. Returns 0 on timeout, >0 ready count, or None on error.
+pub fn poll_fds(mut fds: [PollFd], timeout_ms: i32) -> Option<i32> needs { LinuxSys } {
+    loop {
+        let rc = try { LinuxSys.poll(mut fds, timeout_ms)? } catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue,
+            std.os.Errno { .. } => return .None,
+        }
+        return .Some(rc)
+    }
+}
+
+/// Human-readable text for an errno code.
+pub fn errno_text(code: i32) -> str {
+    std.os.Errno.message(std.os.Errno { code })
+}

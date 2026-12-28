@@ -1,0 +1,12 @@
+#!/bin/sh
+# Package-build clang wrapper for an unpacked UI build prefix.
+# Runtime RUNPATH points at /usr/lib64/clickway2fast, where libwgpu_native.so is bundled.
+p="${WGPU_PREFIX:-$HOME/.local/blood-ui}"
+clang="${BLOOD_CLANG:-clang}"
+resource_dir="${BLOOD_CLANG_RESOURCE_DIR:-$p/lib/clang/22}"
+if [ "$1" = "-v" ]; then
+  exec "$clang" "$@"
+fi
+exec "$clang" -resource-dir "$resource_dir" -DUI_LINUX_HAS_WGPU=1 \
+  -I"$p/include" -I"$p/include/freetype2" -I"$p/include/harfbuzz" \
+  -L"$p/lib" -Wl,-rpath,/usr/lib64/clickway2fast "$@"

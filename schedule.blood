@@ -1,0 +1,187 @@
+/// Click timing and the press/release state machine, kept pure so tests can drive it.
+namespace clickway2fast
+
+@derive(Copy)
+pub struct Timing {
+    pub period_ns: u64
+    pub press_ns: u64
+    pub release_ns: u64
+}
+
+@derive(Copy, std.Eq)
+pub enum Phase {
+    Press
+    Release
+}
+
+/// Click period and 25% press duty cycle. At 20 CPS: 50 ms period, 12.5 ms down.
+pub fn timing_for(cps: u64) -> Timing requires cps >= MIN_CPS && cps <= MAX_CPS {
+    let period_ns = 1_000_000_000 / cps
+    let press_ns = period_ns / 4
+    Timing { period_ns, press_ns, release_ns: period_ns - press_ns }
+}
+
+/// A phase-locked click schedule. `next_ns` is the absolute time of the next transition.
+@derive(Copy)
+pub struct Clicker {
+    pub timing: Timing
+    pub active: bool = false
+    pub pressed: bool = false
+    pub next_ns: u64 = 0
+    pub started_ns: u64 = 0
+    pub clicks: u64 = 0
+}
+
+pub fn Clicker.new(t: Timing) -> Clicker {
+    Clicker { timing: t }
+}
+
+/// Start clicking at `now`: the first press is due immediately.
+pub fn Clicker.toggle_on(mut c: Clicker, now: u64) {
+    c.active = true
+    c.pressed = false
+    c.next_ns = now
+    c.started_ns = now
+    c.clicks = 0
+}
+
+/// Stop clicking. Returns true if the button is currently held and must be released.
+pub fn Clicker.toggle_off(mut c: Clicker) -> bool {
+    c.active = false
+    let held = c.pressed
+    c.pressed = false
+    held
+}
+
+/// The transition due at `now`, if any.
+pub fn Clicker.due(c: Clicker, now: u64) -> Option<Phase> {
+    if !c.active || now < c.next_ns { return .None }
+    if c.pressed { .Some(.Release) } else { .Some(.Press) }
+}
+
+/// Advance the schedule after emitting `phase`. Presses count toward `clicks`.
+pub fn Clicker.mark(mut c: Clicker, phase: Phase) {
+    match phase {
+        .Press => {
+            c.pressed = true
+            c.clicks += 1
+            c.next_ns = c.next_ns.saturating_add(c.timing.press_ns)
+        },
+        .Release => {
+            c.pressed = false
+            c.next_ns = c.next_ns.saturating_add(c.timing.release_ns)
+        },
+    }
+}
+
+/// After a long stall (suspend, debugger), drop missed phases instead of bursting clicks.
+pub fn Clicker.realign_if_late(mut c: Clicker, now: u64) {
+    if c.active && now > c.next_ns.saturating_add(c.timing.period_ns) {
+        c.next_ns = now
+    }
+}
+
+/// Nanoseconds until either the next click transition or `wake_ns`, whichever is sooner.
+pub fn Clicker.wait_budget_ns(c: Clicker, now: u64, wake_ns: u64) -> u64 {
+    let target = if c.active && c.next_ns < wake_ns { c.next_ns } else { wake_ns }
+    target.saturating_sub(now)
+}
+
+/// Rate in clicks per second with one decimal place (rounded), e.g. "20.0".
+pub fn format_rate(clicks: u64, elapsed_ns: u64) -> str {
+    if elapsed_ns == 0 { return "0.0" }
+    let deci = (clicks.saturating_mul(10_000_000_000).saturating_add(elapsed_ns / 2)) / elapsed_ns
+    let whole = deci / 10
+    let frac = deci % 10
+    "$whole.$frac"
+}
+
+/// Click period in milliseconds with one decimal place, e.g. "50.0".
+pub fn format_period_ms(period_ns: u64) -> str {
+    let tenths = (period_ns + 50_000) / 100_000
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac"
+}
+
+test "20 CPS timing" {
+    let t = timing_for(20)
+    assert t.period_ns == 50_000_000
+    assert t.press_ns == 12_500_000
+    assert t.release_ns == 37_500_000
+    assert format_period_ms(t.period_ns) == "50.0"
+    let fast = timing_for(100)
+    assert fast.period_ns == 10_000_000 && fast.press_ns == 2_500_000
+    assert format_period_ms(timing_for(30).period_ns) == "33.3"
+}
+
+test "simulated 20 CPS produces 20 clicks per second" {
+    let c = Clicker.new(timing_for(20))
+    c.toggle_on(1_000_000_000)
+    let clicked_at: Vec<u64> = []
+    let now = 1_000_000_000
+    for _ in 0..2000 {
+        c.realign_if_late(now)
+        if c.due(now) is .Some(phase) {
+            if phase is .Press { clicked_at.push(now) }
+            c.mark(phase)
+        }
+        // Advance 0.5 ms at a time.
+        let n = now
+        now = n + 500_000
+    }
+    assert c.clicks == 20
+    assert clicked_at.len() == 20
+    assert clicked_at[0] == 1_000_000_000
+    assert clicked_at[1] == 1_050_000_000
+    assert clicked_at[19] == 1_950_000_000
+    assert format_rate(c.clicks, 1_000_000_000) == "20.0"
+}
+
+test "toggle off reports a held button and toggle on resets state" {
+    let c = Clicker.new(timing_for(20))
+    c.toggle_on(100)
+    assert c.due(100) is .Some(.Press)
+    c.mark(.Press)
+    assert c.pressed && c.clicks == 1
+    assert c.due(100) is .None
+    let held = c.toggle_off()
+    assert held
+    assert !c.active && !c.pressed
+    assert c.due(1_000_000_000) is .None
+    c.toggle_on(500)
+    assert c.clicks == 0 && c.due(500) is .Some(.Press)
+}
+
+test "late wakeups realign instead of bursting" {
+    let c = Clicker.new(timing_for(20))
+    c.toggle_on(0)
+    c.mark(.Press)
+    // Woke 10 seconds late: schedule jumps to now rather than replaying 200 cycles.
+    c.realign_if_late(10_000_000_000)
+    assert c.next_ns == 10_000_000_000
+    assert c.due(9_999_999_999) is .None
+    assert c.due(10_000_000_000) is .Some(.Release)
+}
+
+test "wait budget picks next transition or rescan" {
+    let c = Clicker.new(timing_for(20))
+    c.toggle_on(0)
+    c.mark(.Press)
+    assert c.wait_budget_ns(0, 1_000_000_000) == 12_500_000
+    // At the press deadline the release is already due, so the loop must handle it before waiting.
+    assert c.wait_budget_ns(12_500_000, 1_000_000_000) == 0
+    c.mark(.Release)
+    assert c.wait_budget_ns(12_500_000, 1_000_000_000) == 37_500_000
+    let idle = Clicker.new(timing_for(20))
+    assert idle.wait_budget_ns(200, 1_000) == 800
+    assert idle.wait_budget_ns(2_000, 1_000) == 0
+}
+
+test "rate formatting rounds to one decimal" {
+    assert format_rate(40, 2_000_000_000) == "20.0"
+    assert format_rate(25, 1_000_000_000) == "25.0"
+    assert format_rate(1, 0) == "0.0"
+    assert format_rate(3, 1_000_000_000) == "3.0"
+    assert format_rate(205, 10_000_000_000) == "20.5"
+}

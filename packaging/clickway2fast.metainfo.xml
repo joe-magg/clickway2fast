@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.joe-magg.clickway2fast</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>clickway2fast</name>
+  <summary>Fast autoclicker for KDE Plasma 6 Wayland</summary>
+  <url type="homepage">https://github.com/joe-magg/clickway2fast</url>
+  <description>
+    <p>
+      clickway2fast is a small autoclicker for KDE Plasma 6 on Wayland. Its global toggle shortcut
+      is managed by KDE through the XDG GlobalShortcuts portal, and mouse clicks are emitted by
+      the tiny mouse-only helper daemon cw2f-helper, which never opens keyboard or evdev devices.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.joe-magg.clickway2fast.desktop</launchable>
+  <provides>
+    <binary>clickway2fast</binary>
+  </provides>
+  <categories>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+</component>

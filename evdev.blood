@@ -1,0 +1,290 @@
+/// Reading toggle-key presses from Linux evdev devices and finding keyboard event nodes.
+namespace clickway2fast
+
+@derive(Copy)
+pub struct ReadResult {
+    pub presses: u64
+    pub closed: bool
+}
+
+@derive(Copy)
+pub struct AddResult {
+    pub added: bool
+    pub denied: bool
+}
+
+@derive(Copy)
+pub struct ScanResult {
+    pub opened: u64
+    pub denied: u64
+    pub candidates: u64
+}
+
+/// Open hotkey input devices plus their paths, kept in matching order.
+pub struct DeviceSet {
+    pub fds: Vec<i32>
+    pub paths: Vec<str>
+}
+
+pub fn DeviceSet.new() -> DeviceSet {
+    DeviceSet { fds: [], paths: [] }
+}
+
+pub fn DeviceSet.len(d: DeviceSet) -> u64 {
+    d.fds.len()
+}
+
+pub fn DeviceSet.has_path(d: DeviceSet, path: str) -> bool {
+    for p in d.paths {
+        if p == path { return true }
+    }
+    false
+}
+
+/// Open an explicitly requested device; failure is reported to the caller.
+pub fn DeviceSet.add_explicit(mut d: DeviceSet, path: str) -> () needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.Libc.open(path, EVDEV_OPEN_FLAGS, 0u32)?
+    d.fds.push(fd)
+    d.paths.push(path.clone())
+}
+
+/// Open a discovered device if it is readable. Missing or already-open paths are ignored.
+pub fn DeviceSet.try_add(mut d: DeviceSet, path: str) -> AddResult needs { std.os.Libc } {
+    if d.has_path(path) { return AddResult { added: false, denied: false } }
+    let fd = try { std.os.Libc.open(path, EVDEV_OPEN_FLAGS, 0u32)? } catch {
+        std.os.Errno { code } => {
+            let denied = code == std.os.EACCES || code == std.os.EPERM
+            return AddResult { added: false, denied }
+        },
+    }
+    d.fds.push(fd)
+    d.paths.push(path.clone())
+    AddResult { added: true, denied: false }
+}
+
+pub fn DeviceSet.close_all(mut d: DeviceSet) needs { std.os.Libc } {
+    for fd in d.fds {
+        std.sys.close_raw(fd)
+    }
+    d.fds.clear()
+    d.paths.clear()
+}
+
+pub fn DeviceSet.poll_list(d: DeviceSet) -> Vec<PollFd> {
+    let pfds: Vec<PollFd> = []
+    for fd in d.fds {
+        pfds.push(PollFd { fd, events: POLLIN, revents: 0 })
+    }
+    pfds
+}
+
+/// Read and discard all queued input events on `fd`, counting hotkey press transitions.
+/// Returns closed=true at EOF or on a non-EAGAIN read error, so the caller can drop the device.
+pub fn read_presses(fd: i32, hotkey: u16) -> ReadResult needs { std.os.Libc } {
+    let presses: u64 = 0
+    let buf: [u8; 1536] = [0; 1536]
+    loop {
+        let n = try { std.os.Libc.read(fd, mut buf)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { break }
+                return ReadResult { presses, closed: true }
+            },
+        }
+        if n == 0 { return ReadResult { presses, closed: true } }
+        presses += count_hotkey_presses(buf, n.to_u64(), hotkey)
+    }
+    ReadResult { presses, closed: false }
+}
+
+/// Count EV_KEY press transitions (value == 1) of `hotkey` in raw 24-byte input_event records.
+/// Auto-repeat (value == 2) and releases (value == 0) are ignored.
+pub fn count_hotkey_presses(data: [u8], n: u64, hotkey: u16) -> u64 {
+    let count: u64 = 0
+    let events = n / EVENT_BYTES
+    let capacity = data.len() / EVENT_BYTES
+    if events > capacity { events = capacity }
+    for i in 0..events {
+        let at = i * EVENT_BYTES
+        let kind = std.bytes.load_u16_le(data, at + 16)
+        let code = std.bytes.load_u16_le(data, at + 18)
+        let value = std.bytes.load_u32_le(data, at + 20)
+        if kind == EV_KEY && code == hotkey && value == 1 {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Parse "eventN" names from /proc/bus/input/devices blocks with a `kbd` handler.
+/// When `include_mice` is true, blocks with a `mouse*` handler are included too so
+/// mouse-button hotkeys work. The autoclicker's own virtual mouse is skipped.
+pub fn parse_input_events(text: str, include_mice: bool) -> Vec<str> {
+    let events: Vec<str> = []
+    let skip_device = false
+    for line in text.lines() {
+        if line.starts_with("I:") {
+            skip_device = false
+            continue
+        }
+        if line.starts_with("N:") {
+            if line.contains(DEVICE_NAME) { skip_device = true }
+            continue
+        }
+        if !line.starts_with("H:") || skip_device { continue }
+        let parts = line.split("Handlers=")
+        if parts.len() < 2 { continue }
+        let handlers = parts[1]
+        let has_kbd = false
+        let has_mouse = false
+        for tok in handlers.split(" ") {
+            let t = tok.trim()
+            if t == "kbd" { has_kbd = true } else if t.starts_with("mouse") { has_mouse = true }
+        }
+        if !(has_kbd || (include_mice && has_mouse)) { continue }
+        for tok in handlers.split(" ") {
+            let t = tok.trim()
+            if t.starts_with("event") {
+                events.push(t.clone())
+            }
+        }
+    }
+    events
+}
+
+/// Read /proc/bus/input/devices, or None if it is unavailable.
+priv fn read_proc_devices() -> Option<str> needs { std.os.Libc } {
+    let bytes = std.bytes.Bytes.new()
+    let ok = try { std.os.read_file("/proc/bus/input/devices", mut bytes)?; true } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !ok { return .None }
+    .Some(bytes.to_str() ?? "")
+}
+
+/// Paths of hotkey-capable event nodes according to /proc/bus/input/devices.
+pub fn hotkey_event_paths(include_mice: bool) -> Vec<str> needs { std.os.Libc } {
+    let paths: Vec<str> = []
+    let text = read_proc_devices() ?? ""
+    for name in parse_input_events(text, include_mice) {
+        paths.push(std.path.join("/dev/input", name))
+    }
+    paths
+}
+
+/// Open any newly connected keyboards (and mice when the hotkey is a mouse button).
+/// Falls back to probing /dev/input/event0..63 when /proc/bus/input/devices is
+/// unavailable or names no matching devices.
+pub fn rescan_keyboards(mut d: DeviceSet, include_mice: bool) -> ScanResult needs { std.os.Libc } {
+    let candidates = hotkey_event_paths(include_mice)
+    let opened: u64 = 0
+    let denied: u64 = 0
+    let total: u64 = 0
+    if candidates.len() > 0 {
+        for path in candidates {
+            total += 1
+            let r = d.try_add(path)
+            if r.added { opened += 1 } else if r.denied { denied += 1 }
+        }
+        return ScanResult { opened, denied, candidates: total }
+    }
+    for i in 0..64 {
+        let path = "/dev/input/event$i"
+        let r = d.try_add(path)
+        if r.added {
+            opened += 1
+            total += 1
+        } else if r.denied {
+            denied += 1
+            total += 1
+        }
+    }
+    ScanResult { opened, denied, candidates: total }
+}
+
+/// Read ready devices, accumulate hotkey presses, and drop closed/unplugged devices.
+pub fn DeviceSet.handle_ready(mut d: DeviceSet, pfds: Vec<PollFd>, hotkey: u16) -> u64 needs { std.os.Libc } {
+    let presses: u64 = 0
+    if pfds.len() != d.fds.len() { return 0 }
+    let i = d.fds.len()
+    loop {
+        if i == 0 { break }
+        i -= 1
+        let rev = pfds[i].revents
+        if rev == 0 { continue }
+        let dead = (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0
+        if (rev & POLLIN) != 0 {
+            let r = read_presses(d.fds[i], hotkey)
+            presses += r.presses
+            if r.closed { dead = true }
+        }
+        if dead {
+            std.sys.close_raw(d.fds[i])
+            let _ = d.fds.swap_remove(i) ?? -1
+            let _ = d.paths.swap_remove(i) ?? ""
+        }
+    }
+    presses
+}
+
+test "parse /proc/bus/input/devices keyboard, mouse, and virtual-mouse blocks" {
+    let sample = """
+I: Bus=0003 Vendor=1532 Product=0084 Version=0100
+N: Name="Razer Keyboard"
+P: Phys=usb-0000:0b:00.3-1/input1
+S: Sysfs=/devices/pci0000:00/input/input3
+U: Uniq=
+H: Handlers=sysrq kbd leds event3
+B: PROP=0
+B: EV=120013
+
+I: Bus=0003 Vendor=1532 Product=0084 Version=0100
+N: Name="Razer Mouse"
+P: Phys=usb-0000:0b:00.3-1/input0
+H: Handlers=mouse0 event2
+B: PROP=0
+B: EV=17
+
+I: Bus=0003 Vendor=0bda Product=1100 Version=0110
+N: Name="USB Keyboard"
+H: Handlers=sysrq kbd event12
+
+I: Bus=0003 Vendor=1209 Product=0001 Version=0001
+N: Name="clickway2fast virtual mouse"
+H: Handlers=mouse3 event28
+
+I: Bus=0003 Vendor=1234 Product=5678 Version=0001
+N: Name="Some Gamepad"
+H: Handlers=js0 event9
+"""
+    let keyboards = parse_input_events(sample, false)
+    assert keyboards.len() == 2
+    assert keyboards[0] == "event3" && keyboards[1] == "event12"
+    let with_mice = parse_input_events(sample, true)
+    assert with_mice.len() == 3
+    assert with_mice[0] == "event3"
+    assert with_mice[1] == "event2"
+    assert with_mice[2] == "event12"
+}
+
+/// Build one input_event record into raw bytes at `out[at..at+24]`.
+priv fn put_event(mut out: [u8], at: u64, kind: u16, code: u16, value: i32) {
+    std.bytes.store_u16_le_slice(mut out, at + 16, kind)
+    std.bytes.store_u16_le_slice(mut out, at + 18, code)
+    std.bytes.store_u32_le_slice(mut out, at + 20, value.to_u32())
+}
+
+test "count only hotkey presses, not releases or repeats" {
+    let buf: [u8; 168] = [0; 168]
+    put_event(mut buf, 0, EV_KEY, 30, 1)      // A down: ignored
+    put_event(mut buf, 24, EV_KEY, 66, 1)     // F8 down: counted
+    put_event(mut buf, 48, EV_KEY, 66, 2)     // F8 repeat: ignored
+    put_event(mut buf, 72, EV_SYN, 0, 0)      // SYN: ignored
+    put_event(mut buf, 96, EV_KEY, 66, 0)     // F8 up: ignored
+    put_event(mut buf, 120, EV_KEY, 66, 1)    // F8 down again: counted
+    put_event(mut buf, 144, EV_KEY, 67, 1)    // F9 down: ignored
+    assert count_hotkey_presses(buf, buf.len(), 66) == 2
+    assert count_hotkey_presses(buf, 24 * 5, 66) == 1
+    assert count_hotkey_presses(buf, 25, 66) == 0
+    assert count_hotkey_presses(buf, 0, 66) == 0
+}
