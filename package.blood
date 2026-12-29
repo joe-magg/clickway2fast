@@ -1,6 +1,7 @@
 Package {
     name: "clickway2fast"
     version: "0.1.0"
+    src: "src"
     entry: "clickway2fast.main"
     toolchain: "0.0.26"
     ffi: Ffi {
