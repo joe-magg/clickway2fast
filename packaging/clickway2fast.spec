@@ -5,7 +5,7 @@
 
 Name:           clickway2fast
 Version:        0.1.0
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Fast autoclicker for KDE Plasma 6 Wayland
 License:        MIT
 URL:            https://github.com/joe-magg/clickway2fast
@@ -25,7 +25,7 @@ or evdev devices.
 install -Dpm0755 %{projectdir}/target/clickway2fast %{buildroot}%{_bindir}/clickway2fast
 install -Dpm0755 %{projectdir}/target/libwgpu_native.so %{buildroot}%{_libdir}/clickway2fast/libwgpu_native.so
 mkdir -p %{buildroot}%{_libexecdir}
-ln -s clickway2fast %{buildroot}%{_libexecdir}/cw2f-helper
+ln -s ../bin/clickway2fast %{buildroot}%{_libexecdir}/cw2f-helper
 install -Dpm0644 %{projectdir}/packaging/clickway2fast.desktop %{buildroot}%{_datadir}/applications/io.github.joe-magg.clickway2fast.desktop
 install -Dpm0644 %{projectdir}/packaging/clickway2fast.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.joe-magg.clickway2fast.svg
 install -Dpm0644 %{projectdir}/packaging/clickway2fast.metainfo.xml %{buildroot}%{_metainfodir}/io.github.joe-magg.clickway2fast.metainfo.xml
@@ -55,5 +55,7 @@ systemctl start cw2f-helper.service >/dev/null 2>&1 || :
 %{_datadir}/licenses/clickway2fast/LICENSE
 
 %changelog
+* Mon Dec 28 2026 clickway2fast contributors - 0.1.0-2
+- Fix cw2f-helper symlink target so the systemd service starts
 * Mon Dec 28 2026 clickway2fast contributors - 0.1.0-1
 - Initial KDE Plasma 6 package: GlobalShortcuts portal hotkeys + mouse-only cw2f-helper daemon
